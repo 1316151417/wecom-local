@@ -109,6 +109,26 @@ class CardHistoryTest(unittest.TestCase):
 
 
 class HistoryPagingTest(unittest.TestCase):
+    def test_media_requires_a_sustained_border_on_just_one_side(self):
+        width, height, stride = 240, 55, 1024
+
+        def side(edges, rows=range(height), inside=130):
+            data = bytearray([40]) * (stride * height)
+            for edge in edges:
+                for y in rows:
+                    for offset in range(16, 35):
+                        x = offset if edge == "left" else width - 1 - offset
+                        i = stride * y + 4 * x
+                        data[i:i + 3] = bytes([inside]) * 3
+            return tool["media_edge_side"](data, width, height, stride)
+
+        self.assertEqual(side(["right"]), "right")
+        self.assertEqual(side(["left"], inside=20), "left")
+        self.assertIsNone(side(["left", "right"]))
+        self.assertIsNone(side([]))
+        self.assertIsNone(side(["right"], range(12)))
+        self.assertIsNone(side(["left"], inside=42))
+
     def test_visible_message_side_identifies_only_the_direct_chat_peer(self):
         rect = tool["Quartz"].CGRectMake
         row = tool["Row"]
@@ -125,6 +145,7 @@ class HistoryPagingTest(unittest.TestCase):
                   "body-center": rect(350, 105, 100, 25), "body-wide": rect(126, 105, 548, 25)}
         with patch.dict(tool["read_history"].__globals__, {
             "connect": lambda: (None, None, None), "open_chat": lambda *_: None,
+            "chat_window_id": lambda *_: None,
             "chat_controls": lambda *_: ("area", "table", "bar"), "table_rows": lambda _: list(source),
             "parse_row": lambda el, **_: source[el], "frame": frames.get,
             "row_contents": lambda el: ["body-" + el], "role": lambda _: "AXTextArea",
@@ -134,6 +155,13 @@ class HistoryPagingTest(unittest.TestCase):
                 result = tool["read_history"](name, date(2026, 8, 26), date(2026, 8, 26), kind=kind, max_pages=1)
                 self.assertEqual([m["sender"] for m in result["messages"]], ["本人", peer, "系统", None, None])
                 self.assertTrue(result["messages"][1]["time_inferred"])
+            with patch.dict(tool["read_history"].__globals__, {
+                "chat_window_id": lambda *_: 17, "rendered_media_side": lambda *_: "right",
+            }):
+                for kind, expected in (("contact", "本人"), ("group", None)):
+                    result = tool["read_history"](name, date(2026, 8, 26), date(2026, 8, 26), kind=kind, max_pages=1)
+                    self.assertEqual(result["messages"][-1]["sender"], expected)
+                    self.assertIsNone(result["messages"][-2]["sender"])
 
     def history(self, pages, source, max_pages=8, newer_pages=0):
         pages = iter(pages)

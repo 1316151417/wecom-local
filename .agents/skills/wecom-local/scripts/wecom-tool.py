@@ -641,7 +641,67 @@ def bubble_side(row_rect, body_rect):
     return None
 
 
-def read_row_details(area, bar, elements, rows, start_date, end_date, today, report=None):
+def chat_window_id(application, window):
+    if not hasattr(Quartz, "CGWindowListCreateImage") or not Quartz.CGPreflightScreenCaptureAccess():
+        return None
+    title = get(window, "Title")
+    if not title:
+        return None
+    pid = application.processIdentifier()
+    windows = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID)
+    matches = [w["kCGWindowNumber"] for w in windows or () if w.get("kCGWindowOwnerPID") == pid
+               and w.get("kCGWindowName") == title and w.get("kCGWindowLayer") == 0]
+    return matches[0] if len(matches) == 1 else None
+
+
+def media_edge_side(pixels, width, height, stride):
+    # In the WeCom 5.0.9 message table, images and bubbles begin 16 logical
+    # points from their edge. A vertical border persists across scanlines;
+    # text, the diagonal watermark and the scrollbar do not have this profile.
+    def contrast(y, a, b):
+        a, b = y * stride + a * 4, y * stride + b * 4
+        return max(abs(pixels[a + c] - pixels[b + c]) for c in range(4))
+
+    def votes(edge, step):
+        outside = edge + step * 13
+        total = 0
+        for i in range(11):
+            y = i * (height - 1) // 10
+            if (contrast(y, outside, edge + step * 15) <= 4
+                    and max(contrast(y, outside, edge + step * x) for x in (16, 17)) >= 9
+                    and contrast(y, outside, edge + step * 19) >= 5):
+                total += 1
+        return total
+
+    left, right = votes(0, 1), votes(width - 1, -1)
+    if left >= 8 and right <= 1:
+        return "left"
+    if right >= 8 and left <= 1:
+        return "right"
+    return None
+
+
+def rendered_media_side(window_id, bounds, viewport):
+    # Exclude timestamps, adjacent rows and WeCom's floating bottom button.
+    top = int(max(bounds.origin.y + bounds.size.height * 0.25, viewport.origin.y + 2)) + 1
+    bottom = int(min(bounds.origin.y + bounds.size.height * 0.75, Quartz.CGRectGetMaxY(viewport) - 54))
+    width, height = int(bounds.size.width), bottom - top
+    if (height < 32 or width < 160 or bounds.origin.x < viewport.origin.x
+            or Quartz.CGRectGetMaxX(bounds) > Quartz.CGRectGetMaxX(viewport)):
+        return None
+    rect = Quartz.CGRectMake(bounds.origin.x, top, width, height)
+    image = Quartz.CGWindowListCreateImage(rect, Quartz.kCGWindowListOptionIncludingWindow, window_id,
+                                           Quartz.kCGWindowImageBoundsIgnoreFraming | Quartz.kCGWindowImageNominalResolution)
+    if (not image or Quartz.CGImageGetWidth(image) != width or Quartz.CGImageGetHeight(image) != height
+            or Quartz.CGImageGetBitsPerComponent(image) != 8 or Quartz.CGImageGetBitsPerPixel(image) != 32):
+        return None
+    data = Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(image))
+    if data is not None:
+        return media_edge_side(memoryview(data), width, height, Quartz.CGImageGetBytesPerRow(image))
+    return None
+
+
+def read_row_details(area, bar, elements, rows, start_date, end_date, today, report=None, window_id=None):
     viewport = frame(area)
     position = get(bar, "Value")
     if viewport is None:
@@ -686,9 +746,9 @@ def read_row_details(area, bar, elements, rows, start_date, end_date, today, rep
             rows[index] = row
             if anchor := day_for_label(row.time_label, today):
                 message_day = anchor[0]
-            if row.sender or not row.text:
+            if row.sender:
                 continue
-            for item in row_contents(element):
+            for item in row_contents(element) if row.text else ():
                 body_text = role(item) == "AXTextArea" and get(item, "Value") == row.text
                 quote_box = row.quoted_text and role(item) == "AXButton" and get(item, "Title") == "按钮"
                 if not (body_text or quote_box):
@@ -706,6 +766,11 @@ def read_row_details(area, bar, elements, rows, start_date, end_date, today, rep
                         and ("撤回了一条消息" in row.text or "加入了群聊" in row.text)):
                     rows[index] = replace(row, sender="系统")
                     break
+            if (window_id and not rows[index].side and not rows[index].sender
+                    and (not row.text or UNSUPPORTED in (row.display_text or ""))):
+                side = rendered_media_side(window_id, bounds, viewport)
+                if side and frame(element) == bounds:
+                    rows[index] = replace(row, side=side)
     finally:
         if moved:
             set_value(bar, "Value", position)
@@ -801,6 +866,7 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
         raise ValueError("开始日期晚于结束日期（未传结束日期时为今天）。")
     application, app, window = connect()
     open_chat(application, app, window, name, kind)
+    window_id = chat_window_id(application, window) if kind == "contact" else None
 
     next_report = 0
 
@@ -849,7 +915,7 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
     area, scrollbar, previous_elements = snapshot()
     today = datetime.now(SHANGHAI).date()
     history_elements, rows = parse_recent_rows(previous_elements, start_date, today, report)
-    read_row_details(area, scrollbar, history_elements, rows, start_date, end_date or today, today, report)
+    read_row_details(area, scrollbar, history_elements, rows, start_date, end_date or today, today, report, window_id)
     status = "尚未确认起点"
     for page in count():
         oldest = min((anchor[0] for row in rows if (anchor := day_for_label(row.time_label, today))), default=None)
@@ -884,7 +950,7 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
             if merged is None:
                 status = "两次读取没有可验证的重叠，起点未确认"
                 break
-        read_row_details(area, scrollbar, elements, merged, start_date, end_date or today, today)
+        read_row_details(area, scrollbar, elements, merged, start_date, end_date or today, today, None, window_id)
         if len(merged) == len(rows):
             rows = merged
             status = "未加载更早消息，起点未确认"
