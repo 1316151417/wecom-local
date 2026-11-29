@@ -1,0 +1,519 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyobjc-framework-ApplicationServices>=11,<13"]
+# ///
+"""通过 macOS 辅助功能在已登录的企业微信中查群、读取聊天记录。"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import sys
+import time
+from dataclasses import asdict, dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import ApplicationServices as AX
+import Quartz
+from AppKit import NSApplicationActivateIgnoringOtherApps, NSRunningApplication
+
+
+BUNDLE_ID = "com.tencent.WeWorkMac"
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+TIME_LABEL = re.compile(
+    r"^(?:(星期[一二三四五六日天]|今天|昨天|前天)\s+"
+    r"|(?:(\d{4})[年/-])?(\d{1,2})[月/-](\d{1,2})日?\s+)?"
+    r"(\d{1,2}:\d{2})(?=\s|$)"
+)
+
+
+class HistoryError(RuntimeError):
+    """The app could not be navigated or its message list identified."""
+
+
+@dataclass(frozen=True)
+class Row:
+    sender: str | None
+    time_label: str | None
+    text: str | None
+    quoted_text: list[str]
+
+    def identity(self):
+        return self.sender, self.text, tuple(self.quoted_text)
+
+
+def get(element, attribute):
+    status, value = AX.AXUIElementCopyAttributeValue(element, "AX" + attribute, None)
+    return value if status == AX.kAXErrorSuccess else None
+
+
+def set_value(element, attribute, value):
+    return AX.AXUIElementSetAttributeValue(element, "AX" + attribute, value) == AX.kAXErrorSuccess
+
+
+def children(element):
+    return get(element, "Children") or ()
+
+
+def role(element):
+    return get(element, "Role")
+
+
+def walk(element):
+    yield element
+    if role(element) != "AXTable":
+        for child in children(element):
+            yield from walk(child)
+
+
+def table_rows(table):
+    return [child for child in children(table) if role(child) == "AXRow"]
+
+
+def row_contents(row):
+    for cell in children(row):
+        if role(cell) == "AXCell":
+            yield from children(cell)
+
+
+def wait_for(check, seconds=3):
+    deadline = time.monotonic() + seconds
+    while True:
+        result = check()
+        if result is not None:
+            return result
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.15)
+
+
+def main_window(app):
+    for window in get(app, "Windows") or ():
+        if get(window, "Title") == "企业微信":
+            return window
+    return None
+
+
+def connect():
+    if not AX.AXIsProcessTrusted():
+        raise HistoryError("运行脚本的应用没有 macOS 辅助功能权限。")
+    processes = NSRunningApplication.runningApplicationsWithBundleIdentifier_(BUNDLE_ID)
+    if len(processes) != 1:
+        raise HistoryError("请启动一个已登录的 Mac 企业微信客户端。")
+    application = processes[0]
+    application.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
+    app = AX.AXUIElementCreateApplication(application.processIdentifier())
+    window = wait_for(lambda: main_window(app))
+    if window is None:
+        raise HistoryError("请打开企业微信的「消息」主窗口。")
+    AX.AXUIElementPerformAction(window, "AXRaise")
+    return application, app, window
+
+
+def conversation_panel(window):
+    for panel in walk(window):
+        if role(panel) == "AXSplitGroup" and any(
+            role(item) == "AXButton" and get(item, "Help") == "发起群聊" for item in children(panel)
+        ):
+            return panel
+    raise HistoryError("找不到会话列表，请先打开企微的「消息」页面。")
+
+
+def direct_tables(panel):
+    for area in children(panel):
+        if role(area) == "AXScrollArea":
+            yield from (item for item in children(area) if role(item) == "AXTable")
+
+
+def chat_controls(window, group):
+    fields = [element for element in walk(window) if role(element) == "AXTextField"]
+    if len(fields) < 2 or get(fields[1], "Value") != group:
+        return None
+
+    for container in walk(window):
+        if role(container) != "AXSplitGroup":
+            continue
+        nodes = children(container)
+        fields = [item for item in nodes if role(item) == "AXTextField"]
+        if not fields or not any(get(field, "Value") == group for field in fields):
+            continue
+
+        widgets = [item for child in nodes for item in walk(child)]
+        if not any(role(item) == "AXButton" and get(item, "Help") == "添加群成员" for item in widgets):
+            continue
+
+        for area in widgets:
+            if role(area) != "AXScrollArea":
+                continue
+            area_items = children(area)
+            table = next((item for item in area_items if role(item) == "AXTable"), None)
+            # WeCom 5.0.9 reports both bars as vertical.
+            bars = [item for item in area_items if role(item) == "AXScrollBar"]
+            if table is not None and len(bars) == 2:
+                return area, table, bars[0]
+    return None
+
+
+def search_group_rows(app):
+    for window in get(app, "Windows") or ():
+        if get(window, "Title"):
+            continue
+        for table in (element for element in walk(window) if role(element) == "AXTable"):
+            section = None
+            matches = []
+            for row in table_rows(table):
+                items = list(row_contents(row))
+                heading = next((get(item, "Value") for item in items if role(item) == "AXTextArea"), None)
+                if heading:
+                    section = heading
+                    continue
+                if len(items) == 1 and role(items[0]) == "AXGroup":
+                    section = None
+                labels = [item for item in items if role(item) == "AXStaticText"]
+                if not labels:
+                    continue
+                name = get(labels[0], "Value") or ""
+                # This footer distinguishes actual query results from the recent-search list.
+                if section is None and name.startswith("进入全局搜索"):
+                    return matches
+                if section == "群聊" and name:
+                    matches.append((name, row))
+    return None
+
+
+def search_groups(app, window, query):
+    panel = conversation_panel(window)
+    search = next((i for i in children(panel) if role(i) == "AXTextField"), None)
+    if search is None or not set_value(search, "Focused", True):
+        raise HistoryError("找不到可输入的企微搜索框。")
+    if get(search, "Value"):
+        if not set_value(search, "Value", ""):
+            raise HistoryError("未能清除上一次搜索。")
+        if wait_for(lambda: True if search_group_rows(app) is None else None) is None:
+            raise HistoryError("企微仍在展示上一次的搜索结果。")
+    if not set_value(search, "Value", query):
+        raise HistoryError("企微搜索框无法输入关键词。")
+    # WeCom searches asynchronously and can populate groups after drawing the footer.
+    time.sleep(0.55)
+    matches = wait_for(lambda: search_group_rows(app))
+    if matches == []:
+        wait_for(lambda: search_group_rows(app) or None, seconds=1.5)
+        matches = search_group_rows(app)
+    if matches is None or get(search, "Value") != query:
+        raise HistoryError("未能确认企微搜索结果，请检查「消息」页面。")
+    return search, matches
+
+
+def click_row(application, row):
+    position = get(row, "Position")
+    size = get(row, "Size")
+    if position is None or size is None:
+        raise HistoryError("企微没有提供目标行的位置。")
+    has_position, point = AX.AXValueGetValue(position, AX.kAXValueCGPointType, None)
+    has_size, bounds = AX.AXValueGetValue(size, AX.kAXValueCGSizeType, None)
+    if not (has_position and has_size and bounds.width > 1 and bounds.height > 1):
+        raise HistoryError("企微目标行不可点击。")
+
+    location = point.x + bounds.width / 2, point.y + bounds.height / 2
+    status, hit = AX.AXUIElementCopyElementAtPosition(AX.AXUIElementCreateSystemWide(), *location, None)
+    if status != AX.kAXErrorSuccess or hit is None or not application.isActive():
+        raise HistoryError("目标行当前不可点击，请将企业微信置于前台。")
+    if AX.AXUIElementGetPid(hit, None)[1] != application.processIdentifier():
+        raise HistoryError("目标行被其他窗口遮挡。")
+    target = hit
+    while target is not None and role(target) not in ("AXRow", "AXWindow"):
+        target = get(target, "Parent")
+    if target != row:
+        raise HistoryError("鼠标位置与企微目标行不一致。")
+    for kind in (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
+        event = Quartz.CGEventCreateMouseEvent(None, kind, location, Quartz.kCGMouseButtonLeft)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+
+
+def list_groups(query, limit):
+    application, app, window = connect()
+    if query is not None:
+        search, matches = search_groups(app, window, query)
+        groups = [{"name": name} for name, _ in matches]
+        set_value(search, "Value", "")
+        set_value(search, "Focused", False)
+        scope = "企微搜索面板展示的「群聊」匹配项"
+    else:
+        panel = conversation_panel(window)
+        nav = get(panel, "Parent")
+        group_row = None
+        for table in direct_tables(nav):
+            filters = {
+                get(item, "Value"): row
+                for row in table_rows(table)
+                for item in row_contents(row) if role(item) == "AXStaticText"
+            }
+            if "单聊" in filters and "群聊" in filters:
+                group_row = filters["群聊"]
+                break
+        if group_row is None:
+            raise HistoryError("找不到侧栏「群聊」筛选。可用 groups --query 关键词 搜索群。")
+        click_row(application, group_row)
+        # The client rebuilds the conversation table after the click event.
+        time.sleep(0.5)
+        panel = conversation_panel(window)
+        table = next(direct_tables(panel), None)
+        if table is None:
+            raise HistoryError("找不到群聊会话列表。")
+        groups = []
+        for row in table_rows(table):
+            items = list(row_contents(row))
+            if not items or role(items[0]) != "AXImage" or get(items[0], "Description") == "avatar folded group":
+                continue
+            labels = [item for item in items if role(item) == "AXStaticText"]
+            if labels and (name := get(labels[0], "Value")):
+                entry = {"name": name}
+                if len(labels) >= 3:
+                    entry["activity_label"] = get(labels[-1], "Value")
+                groups.append(entry)
+        scope = "企微「群聊」筛选中已加载的会话，不含折叠聊天内的群"
+    return {"scope": scope, "query": query, "matched": len(groups), "groups": groups[:limit]}
+
+
+def open_group(application, app, window, group):
+    controls = chat_controls(window, group)
+    if controls is not None:
+        return controls
+    search, matches = search_groups(app, window, group)
+    results = [row for name, row in matches if name == group]
+    if not results:
+        raise HistoryError("企微搜索中没有找到完全匹配的群聊。")
+    if len(results) > 1:
+        raise HistoryError(f"找到 {len(results)} 个同名群，请先在企微打开目标群，再调用脚本。")
+    click_row(application, results[0])
+    controls = wait_for(
+        lambda: chat_controls(window, group) if not get(search, "Value") else None
+    )
+    if controls is None:
+        raise HistoryError("点击搜索结果后，未能核对目标群标题和消息区。")
+    return controls
+
+
+def parse_row(row):
+    sender = time_label = None
+    bodies = []
+    for element in row_contents(row):
+        kind = role(element)
+        value = get(element, "Value")
+        if kind == "AXButton" and sender is None and not bodies:
+            title = get(element, "Title")
+            if title and title != "按钮":
+                sender = re.sub(r"\s*\(\d{5,}\)$", "", title)
+        if not bodies and kind in ("AXStaticText", "AXText") and isinstance(value, str):
+            time_label = time_label or TIME_LABEL.match(value.strip())
+        if kind == "AXTextArea" and isinstance(value, str) and value:
+            bodies.append(value)
+
+    # The client's quote layout places the quoted body before the new message.
+    return Row(sender, time_label[0] if time_label else None, bodies[-1] if bodies else None, bodies[:-1])
+
+
+def day_for_label(label, today):
+    match = TIME_LABEL.match(label or "")
+    if match is None:
+        return None
+    relative, year, month, day, clock = match.groups()
+    if relative in ("今天", "昨天", "前天"):
+        resolved = today - timedelta(days=("今天", "昨天", "前天").index(relative))
+    elif relative:
+        weekday = "一二三四五六日".index(relative[-1].replace("天", "日"))
+        resolved = today - timedelta(days=(today.weekday() - weekday) % 7)
+    elif not month:
+        resolved = today
+    else:
+        try:
+            resolved = date(int(year) if year else today.year, int(month), int(day))
+            if not year and resolved > today:
+                resolved = resolved.replace(year=resolved.year - 1)
+        except ValueError:
+            return None
+    return resolved, clock
+
+
+def merge_older(older, newer):
+    """Merge overlapping windows by order, retaining repeated messages."""
+    left = [item.identity() for item in older]
+    right = [item.identity() for item in newer]
+    if not left:
+        return None
+    for length in range(min(len(left), len(right)), 1, -1):
+        if left[-length:] == right[:length]:
+            overlap = [
+                old if old.time_label else new
+                for old, new in zip(older[-length:], newer[:length])
+            ]
+            return older[:-length] + overlap + newer[length:]
+    # A cumulative table may finish at the same latest message as the last read.
+    if left == right:
+        return older
+    return None
+
+
+def read_history(group: str, start_date: date, end_date: date | None, *, max_pages: int = 80) -> dict:
+    """Return AX-exposed message text, source labels and range verification."""
+    if not group.strip() or group != group.strip():
+        raise ValueError("请提供完整群名，且首尾不要带空格。")
+    if start_date > (end_date or datetime.now(SHANGHAI).date()):
+        raise ValueError("开始日期晚于结束日期（未传结束日期时为今天）。")
+    application, app, window = connect()
+    open_group(application, app, window, group)
+
+    for _ in range(max_pages + 1):
+        controls = chat_controls(window, group)
+        if controls is None:
+            raise HistoryError("群聊窗口在读取过程中改变。")
+        area, _, bar = controls
+        if get(bar, "Value") == 1.0 or get(bar, "Enabled") is False:
+            break
+        if not set_value(bar, "Value", 1.0):
+            if AX.AXUIElementPerformAction(area, "AXScrollDownByPage") != AX.kAXErrorSuccess:
+                raise HistoryError("无法滚动到群聊的最新消息。")
+        time.sleep(0.6)
+    else:
+        raise HistoryError("达到翻页上限，无法确认群聊已滚到最新消息。")
+
+    def snapshot():
+        controls = chat_controls(window, group)
+        if controls is None:
+            raise HistoryError("群聊窗口在读取过程中改变。")
+        area, table, scrollbar = controls
+        return area, scrollbar, [parse_row(row) for row in table_rows(table)]
+
+    area, scrollbar, rows = snapshot()
+    previous_snapshot = rows
+    today = datetime.now(SHANGHAI).date()
+    status = "尚未确认起点"
+    for _ in range(max_pages + 1):
+        anchors = [day_for_label(row.time_label, today) for row in rows if row.time_label]
+        if any(anchor is not None and anchor[0] < start_date for anchor in anchors):
+            status = "已越过起点"
+            break
+        if _ == max_pages:
+            status = "达到翻页上限，起点未确认"
+            break
+        if not rows:
+            status = "企微未提供可读消息行"
+            break
+        if not set_value(scrollbar, "Value", 0.0):
+            if AX.AXUIElementPerformAction(area, "AXScrollUpByPage") != AX.kAXErrorSuccess:
+                status = "企微未响应向上滚动，起点未确认"
+                break
+        time.sleep(0.35)
+
+        def changed_snapshot():
+            observed = snapshot()
+            return observed if observed[2] != previous_snapshot else None
+
+        updated = wait_for(changed_snapshot, seconds=2)
+        if updated is None:
+            status = "未加载更早消息，起点未确认"
+            break
+        area, scrollbar, newer_snapshot = updated
+        merged = merge_older(newer_snapshot, rows)
+        if merged is None:
+            status = "两次读取没有可验证的重叠，起点未确认"
+            break
+        if merged == rows:
+            status = "未加载更早消息，起点未确认"
+            break
+        previous_snapshot = newer_snapshot
+        rows = merged
+
+    result = []
+    message_day = None
+    last_anchor = None
+    for row in rows:
+        resolved = day_for_label(row.time_label, today)
+        if resolved:
+            message_day, clock = resolved
+            if last_anchor is not None and message_day < last_anchor:
+                raise HistoryError("客户端时间标签出现倒序，无法可靠判断日期范围。")
+            last_anchor = message_day
+        if message_day is None or message_day < start_date or (end_date and message_day > end_date):
+            continue
+        result.append(
+            {
+                **asdict(row),
+                "date": message_day.isoformat(),
+                "time": clock if resolved else None,
+                "date_inferred": resolved is None,
+            }
+        )
+    return {
+        "group": group, "start": start_date.isoformat(), "end": end_date.isoformat() if end_date else None,
+        "complete": status == "已越过起点", "coverage": status, "messages": result,
+    }
+
+
+def save_history(result: dict, destination: str | Path) -> None:
+    """Save a new local JSON file, keeping any existing file intact."""
+    path = Path(destination).expanduser()
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+        json.dump(result, file, ensure_ascii=False, indent=2)
+        file.write("\n")
+
+
+def iso_day(text):
+    try:
+        value = date.fromisoformat(text)
+        if value.isoformat() == text:
+            return value
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("日期格式为 YYYY-MM-DD，例如 2026-11-23")
+
+
+def positive_int(text):
+    if not text.isdecimal() or int(text) < 1:
+        raise argparse.ArgumentTypeError("请输入正整数")
+    return int(text)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, epilog="输出 UTF-8 JSON。退出码 0 表示成功，1 为读取失败，2 为参数错误，3 为取得部分历史。")
+    commands = parser.add_subparsers(dest="command", required=True)
+    groups = commands.add_parser("groups", help="列出群聊，或按关键词搜索企微群名")
+    groups.add_argument("--query", metavar="关键词", help="使用企微搜索，可找到未列在近期会话中的群")
+    groups.add_argument("--limit", type=positive_int, metavar="N", help="最多返回多少条，默认返回面板中所有可读取的结果")
+    history = commands.add_parser("history", help="按上海日期读取指定群聊的消息原文")
+    history.add_argument("--group", required=True, metavar="群名", help="企微显示的完整群名")
+    history.add_argument("--start", type=iso_day, required=True, metavar="YYYY-MM-DD", help="开始日期，含当天")
+    history.add_argument("--end", type=iso_day, metavar="YYYY-MM-DD", help="结束日期，含当天。省略时读到最新消息")
+    history.add_argument("--output", metavar="FILE", help="将记录写入新 JSON 文件，默认写到标准输出")
+    history.add_argument("--max-pages", type=positive_int, default=80, metavar="N", help="最多向前加载多少页，默认 80")
+    args = parser.parse_args()
+    if args.command == "groups" and args.query is not None and not args.query.strip():
+        parser.error("--query 不能为空")
+    try:
+        # Concurrent invocations share one UI. Serialize their navigation without a lock file.
+        with open(__file__, "rb") as script:
+            fcntl.flock(script, fcntl.LOCK_EX)
+            if args.command == "groups":
+                result = list_groups(args.query.strip() if args.query else None, args.limit)
+            else:
+                result = read_history(args.group, args.start, args.end, max_pages=args.max_pages)
+        if args.command == "history" and args.output:
+            save_history(result, args.output)
+            result["message_count"] = len(result.pop("messages"))
+            result["output"] = str(Path(args.output).expanduser().resolve())
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 3 if result.get("complete") is False else 0
+    except ValueError as exc:
+        parser.error(str(exc))
+    except (HistoryError, OSError) as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
