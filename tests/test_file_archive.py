@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / ".agents/skills/wecom-local-file/scripts/archive.py"
+SCRIPT = ROOT / ".agents/skills/wecom-local-history/scripts/archive.py"
 archive = runpy.run_path(str(SCRIPT))
 TZ = ZoneInfo("Asia/Shanghai")
 

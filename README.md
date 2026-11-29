@@ -18,7 +18,7 @@ npx skills add 1316151417/wecom-local --skill wecom-local -g
 需要复用聊天记录时，加装本地归档 skill。两个 skill 请选择同一个 agent。
 
 ```sh
-npx skills add 1316151417/wecom-local --skill wecom-local-file -g
+npx skills add 1316151417/wecom-local --skill wecom-local-history -g
 ```
 
 ## 使用
@@ -27,7 +27,7 @@ npx skills add 1316151417/wecom-local --skill wecom-local-file -g
 
 > 查一下「项目群」本周最后一次提到“回滚”的消息，带上前后各两条原文。
 
-安装 `wecom-local-file` 后，查聊天记录会优先检索本地已覆盖的日期，其余日期从企微实时查。要保存记录，可以说“把「项目群」11 月 23 日到 27 日的消息同步到本地”。每个会话的每日文本和同步状态文件 `_sync.json` 都在 `~/.wecom-local/history/` 的 `groups/` 或 `contacts/` 下。
+安装 `wecom-local-history` 后，普通检索在后台读取本地档案。需要从企微补查时，会先说明缺少哪些日期，征得同意后再操作客户端。要保存记录，可以说“把「项目群」11 月 23 日到 27 日的消息同步到本地”。每个会话的每日文本和同步状态文件 `_sync.json` 都在 `~/.wecom-local/history/` 的 `groups/` 或 `contacts/` 下。
 
 也可以从仓库根目录运行脚本。
 

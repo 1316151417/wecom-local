@@ -180,7 +180,7 @@ def read_days(read, kind, name, span):
         return None, history["coverage"]
     batches = history.get("days")
     if history.get("complete") is not True or not isinstance(batches, dict):
-        raise ValueError("无法确认读取完整性，请将 wecom-local 和 wecom-local-file 更新到配套版本。")
+        raise ValueError("无法确认读取完整性，请将 wecom-local 和 wecom-local-history 更新到配套版本。")
     if not set(batches).issubset(span) or not all(
         isinstance(blocks, list) and all(isinstance(text, str) and text for text in blocks)
         for blocks in batches.values()

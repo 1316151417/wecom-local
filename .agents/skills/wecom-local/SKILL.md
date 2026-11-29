@@ -1,11 +1,11 @@
 ---
 name: wecom-local
-description: 在 Mac 企业微信客户端查找群聊或单聊，实时读取、导出聊天原文，或检索关键词及上下文。
+description: 用户明确要求或同意操作 Mac 企业微信客户端时，查找会话、读取或检索聊天原文。也为指定会话的同步提供消息。
 ---
 
 # 企微聊天记录
 
-从本文件所在目录执行 [scripts/wecom-tool.py](scripts/wecom-tool.py)。脚本用 `uv` 启动，自行唤起已登录的企微「消息」窗口。参数见子命令的 `--help`。
+常规历史检索先用已安装的 `wecom-local-history` 在后台查档案。这里的查群、查人和读消息都会操作企微窗口，可能移动鼠标。只有用户明确要求或同意使用客户端，或明确要求同步指定会话时，才从本目录执行 [scripts/wecom-tool.py](scripts/wecom-tool.py)。脚本用 `uv` 启动，参数见子命令的 `--help`。
 
 ## 定位会话
 
@@ -16,8 +16,6 @@ description: 在 Mac 企业微信客户端查找群聊或单聊，实时读取�
 把选中结果的 `name` 原样传给 `--group` 或 `--contact`，保留联系人名称中的编号。多个候选符合描述时让用户选。若完整显示名也相同，请用户先在企微打开目标会话。
 
 ## 读取与检索
-
-已安装 `wecom-local-file` 时，常规历史检索先由它按日期判断本地覆盖。用户指定实时读取，或由 `wecom-local-file` 转来待查日期时，直接读取客户端。
 
 - 查某句话或某个关键词，用 `./scripts/wecom-tool.py find --contact "$name" --start "$start" --text "$keyword"`。在群里查时换用 `--group`。默认返回命中前后各两条，重叠片段合并。用户问“上次”时加 `--limit 1`。片段中 `matched_in` 标明命中正文还是引用。
 - 通读或总结用 `./scripts/wecom-tool.py history --group "$name" --start "$start"`，单聊换用 `--contact`。默认直接使用标准输出的 JSON。用户要可复制的聊天实录时，给 `history` 或 `find` 加 `--format text`。需要保存时，用 `--output` 指定新文件，文件内容采用所选格式。
