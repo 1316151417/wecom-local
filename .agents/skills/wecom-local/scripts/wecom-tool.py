@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field, replace
-from itertools import chain
+from itertools import chain, count
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -82,6 +82,9 @@ def walk(element):
 
 
 def table_rows(table):
+    rows = get(table, "Rows")
+    if rows is not None:
+        return list(rows)
     return [child for child in children(table) if role(child) == "AXRow"]
 
 
@@ -491,6 +494,35 @@ def mixed_post_text(row, elements, body_parts, display):
     return "\n".join(value for _, value in sorted(parts + gaps))
 
 
+def element_fields(element):
+    attributes = ("AXRole", "AXValue", "AXTitle")
+    status, values = AX.AXUIElementCopyMultipleAttributeValues(element, attributes, 0, None)
+    if status != AX.kAXErrorSuccess or values is None:
+        return tuple(get(element, key[2:]) for key in attributes)
+    # AX puts an error value in each unsupported attribute's slot.
+    return tuple(None if isinstance(v, AX.AXValueRef) and AX.AXValueGetType(v) == AX.kAXValueAXErrorType
+                 else v for v in values)
+
+
+def reaction_badges(elements, bodies, buttons, visible_layout):
+    if not buttons or len(bodies) < 2:
+        return set()
+    candidates = {i for i, _, _ in bodies if i + 1 in buttons}
+    if visible_layout:
+        # Reaction text and its button share a baseline below the bubble.
+        # Their position in the AX child list can change when cells are reused.
+        bounds = [r for i in buttons if (r := frame(elements[i])) is not None]
+        if bounds:
+            candidates = {i for i, el, _ in bodies if (r := frame(el)) is not None and any(
+                abs(Quartz.CGRectGetMidY(r) - Quartz.CGRectGetMidY(b)) <= 3 and
+                abs(r.origin.x - b.origin.x) <= b.size.width + 3 for b in bounds)}
+    if not candidates:
+        return set()
+    sizes = {i: text_size(el) for i, el, _ in bodies}
+    largest = max(sizes.values())
+    return {i for i in candidates if 0 < sizes[i] < largest}
+
+
 def parse_row(row, *, visible_layout=False):
     sender = time_label = None
     bodies = []
@@ -500,12 +532,10 @@ def parse_row(row, *, visible_layout=False):
     icons = set()
     elements = list(row_contents(row))
     for index, element in enumerate(elements):
-        kind = role(element)
-        value = get(element, "Value")
-        if kind == "AXButton" and not get(element, "Title"):
+        kind, value, title = element_fields(element)
+        if kind == "AXButton" and not title:
             reaction_buttons.add(index)
         if kind == "AXButton" and sender is None and not bodies:
-            title = get(element, "Title")
             if title and title != "按钮":
                 sender = re.sub(r"\s*\(\d{5,}\)$", "", title)
         if not bodies and kind in ("AXStaticText", "AXText") and isinstance(value, str):
@@ -533,12 +563,14 @@ def parse_row(row, *, visible_layout=False):
     # A small label beside the emoji reaction button lists the participants.
     reaction_names = ()
     has_quote_author = any(v.rstrip().endswith((":", "：")) for _, v in static_labels)
-    if len(bodies) > 1 and not has_quote_author and any(i + 1 in reaction_buttons for i, _, _ in bodies):
-        sizes = {i: text_size(e) for i, e, _ in bodies}
-        largest = max(sizes.values())
-        badges = {i for i, _, _ in bodies if i + 1 in reaction_buttons and 0 < sizes[i] < largest}
+    badges = reaction_badges(elements, bodies, reaction_buttons, visible_layout)
+    if badges:
         reaction_names = tuple(v for i, _, v in bodies if i in badges)
         bodies = [b for b in bodies if b[0] not in badges]
+    if has_quote_author and visible_layout and len(bodies) > 1:
+        positions = {i: frame(el) for i, el, _ in bodies}
+        if all(r is not None for r in positions.values()):
+            bodies.sort(key=lambda part: (positions[part[0]].origin.y, positions[part[0]].origin.x))
     text = None
     quotes = []
     if bodies:
@@ -605,7 +637,7 @@ def right_aligned_body(row_rect, body_rect):
     return 0 <= right <= 36 and left > 36 and left - right > 24
 
 
-def read_row_details(area, bar, elements, rows, start_date, end_date, today):
+def read_row_details(area, bar, elements, rows, start_date, end_date, today, report=None):
     viewport = frame(area)
     position = get(bar, "Value")
     if viewport is None:
@@ -614,6 +646,8 @@ def read_row_details(area, bar, elements, rows, start_date, end_date, today):
     message_day = None
     try:
         for index, (element, row) in enumerate(zip(elements, rows)):
+            if report and index % 64 == 0:
+                report(f"正在核对已加载消息的展示内容，{index}/{len(elements)} 行")
             anchor = day_for_label(row.time_label, today)
             if anchor:
                 message_day = anchor[0]
@@ -706,7 +740,7 @@ def common_rows(older, newer):
     return len(suffix) if suffix == newer[:len(suffix)] else 0
 
 
-def merge_older(older, newer, today, common=0):
+def merge_older(older, newer, today):
     """Merge overlapping windows by order, retaining repeated messages."""
     left = [item.identity() for item in older]
     right = [item.identity() for item in newer]
@@ -714,16 +748,16 @@ def merge_older(older, newer, today, common=0):
         return None
     # A single row is enough only when both snapshots contain that row alone.
     minimum = 1 if len(left) == len(right) == 1 else 2
-    for length in ([common] if common else range(min(len(left), len(right)), minimum - 1, -1)):
-        if not common and left[-length:] != right[:length]:
+    for length in range(min(len(left), len(right)), minimum - 1, -1):
+        if left[-length:] != right[:length]:
             continue
         overlap = []
         for old, new in zip(older[-length:], newer[:length]):
-            if not common and not compatible_times(old, new, today):
+            if not compatible_times(old, new, today):
                 break
             displays = [s for s in (old.display_text, new.display_text) if s]
             # Two fully rendered cards from the same sender can have different bodies.
-            if not common and len(displays) == 2 and all(s.startswith("[卡片]\n") for s in displays) and displays[0] != displays[1]:
+            if len(displays) == 2 and all(s.startswith("[卡片]\n") for s in displays) and displays[0] != displays[1]:
                 break
             display = max(displays, key=lambda s: len(s.replace(UNSUPPORTED, "")), default=None)
             base = new if new.checked or (not old.text and new.text) else old
@@ -734,7 +768,25 @@ def merge_older(older, newer, today, common=0):
     return None
 
 
-def read_history(name: str, start_date: date, end_date: date | None, *, kind: str, max_pages: int) -> dict:
+def parse_recent_rows(elements, start_date, today, report=None):
+    # A previously opened conversation may already have months of rows in memory.
+    batches = []
+    end = len(elements)
+    while end:
+        if report:
+            report(f"正在从最新消息向前读取，已读 {len(elements) - end}/{len(elements)} 行")
+        start = max(0, end - 64)
+        batch = [parse_row(element) for element in elements[start:end]]
+        batches.append(batch)
+        end = start
+        if any(anchor and anchor[0] < start_date for anchor in
+               (day_for_label(row.time_label, today) for row in batch)):
+            break
+    return elements[end:], list(chain.from_iterable(reversed(batches)))
+
+
+def read_history(name: str, start_date: date, end_date: date | None, *, kind: str, max_pages: int | None,
+                 progress=False) -> dict:
     """Return AX-exposed message text, source labels and range verification."""
     if not name.strip() or name != name.strip():
         raise ValueError("请提供完整会话名称，且首尾不要带空格。")
@@ -743,19 +795,39 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
     application, app, window = connect()
     open_chat(application, app, window, name, kind)
 
-    for _ in range(max_pages + 1):
+    next_report = 0
+
+    def report(message):
+        nonlocal next_report
+        now = time.monotonic()
+        if progress and now >= next_report:
+            print(f"{name}｜{message}", file=sys.stderr, flush=True)
+            next_report = now + 5
+
+    last_position = None
+    last_advance = time.monotonic()
+    while True:
         controls = chat_controls(window, name, kind)
         if controls is None:
             raise HistoryError("会话窗口在读取过程中改变。")
-        area, _, bar = controls
-        if get(bar, "Value") == 1.0 or get(bar, "Enabled") is False:
+        area, table, bar = controls
+        position = get(bar, "Value")
+        if position == 1.0 or get(bar, "Enabled") is False:
             break
+        # Reopening a chat can restore an old viewport. Each jump may load one
+        # more page towards the present, independently of the requested lookback.
+        elements = table_rows(table)
+        marker = (position, len(elements), elements[-1] if elements else None)
+        now = time.monotonic()
+        if marker != last_position:
+            last_position, last_advance = marker, now
+        elif now - last_advance >= 3:
+            raise HistoryError("企微未继续向下加载，无法确认已滚到最新消息。")
+        report(f"正在回到最新消息，窗口已加载 {len(elements)} 行")
         if not set_value(bar, "Value", 1.0):
             if AX.AXUIElementPerformAction(area, "AXScrollDownByPage") != AX.kAXErrorSuccess:
                 raise HistoryError("无法滚动到会话的最新消息。")
-        time.sleep(0.6)
-    else:
-        raise HistoryError("达到翻页上限，无法确认会话已滚到最新消息。")
+        time.sleep(0.15)
 
     def snapshot(previous_elements=None):
         controls = chat_controls(window, name, kind)
@@ -765,19 +837,20 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
         elements = table_rows(table)
         if elements == previous_elements:
             return None
-        return area, scrollbar, elements, [parse_row(element) for element in elements]
+        return area, scrollbar, elements
 
-    area, scrollbar, elements, rows = snapshot()
-    previous_elements = history_elements = elements
+    area, scrollbar, previous_elements = snapshot()
     today = datetime.now(SHANGHAI).date()
-    read_row_details(area, scrollbar, elements, rows, start_date, end_date or today, today)
+    history_elements, rows = parse_recent_rows(previous_elements, start_date, today, report)
+    read_row_details(area, scrollbar, history_elements, rows, start_date, end_date or today, today, report)
     status = "尚未确认起点"
-    for _ in range(max_pages + 1):
-        anchors = [day_for_label(row.time_label, today) for row in rows if row.time_label]
-        if any(anchor is not None and anchor[0] < start_date for anchor in anchors):
+    for page in count():
+        oldest = min((anchor[0] for row in rows if (anchor := day_for_label(row.time_label, today))), default=None)
+        report(f"已向前翻 {page} 页，累计 {len(rows)} 行，最早日期 {oldest or '待确认'}")
+        if oldest and oldest < start_date:
             status = "已越过起点"
             break
-        if _ == max_pages:
+        if page == max_pages:
             status = "达到翻页上限，起点未确认"
             break
         if not rows:
@@ -787,19 +860,25 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
             if AX.AXUIElementPerformAction(area, "AXScrollUpByPage") != AX.kAXErrorSuccess:
                 status = "企微未响应向上滚动，起点未确认"
                 break
-        time.sleep(0.35)
-
         updated = wait_for(lambda: snapshot(previous_elements), seconds=2)
         if updated is None:
             status = "未加载更早消息，起点未确认"
             break
-        area, scrollbar, elements, newer_snapshot = updated
-        merged = merge_older(newer_snapshot, rows, today, common_rows(elements, history_elements))
-        if merged is None:
-            status = "两次读取没有可验证的重叠，起点未确认"
-            break
+        area, scrollbar, elements = updated
+        overlap = common_rows(elements, history_elements)
+        if overlap:
+            # Native row references match in order. Keep their rendered content.
+            added = [parse_row(element) for element in elements[:-overlap]]
+            merged = added + rows
+        else:
+            # Some clients rebuild the AX rows. Verify overlap from message content.
+            page_rows = [parse_row(element) for element in elements]
+            merged = merge_older(page_rows, rows, today)
+            if merged is None:
+                status = "两次读取没有可验证的重叠，起点未确认"
+                break
         read_row_details(area, scrollbar, elements, merged, start_date, end_date or today, today)
-        if merged == rows:
+        if len(merged) == len(rows):
             rows = merged
             status = "未加载更早消息，起点未确认"
             break
@@ -947,6 +1026,10 @@ def positive_int(text):
     return int(text)
 
 
+def page_limit(text):
+    return None if text == "all" else positive_int(text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog="默认输出 UTF-8 JSON。退出码 0 表示成功，1 为读取失败，2 为参数错误，3 为取得部分历史。")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -972,7 +1055,9 @@ def main():
             format_help += "。daily-text 返回含日期、逐条 text 原文和读取状态的 JSON，供按天归档"
         command.add_argument("--format", choices=formats, default="json", help=format_help)
         command.add_argument("--output", metavar="FILE", help="将指定格式的结果写入新文件，默认写到标准输出")
-        command.add_argument("--max-pages", type=positive_int, default=80, metavar="N", help="最多向前加载多少页，默认 80")
+        command.add_argument("--max-pages", type=page_limit, default=80, metavar="N|all",
+                             help="最多向前加载多少页，默认 80。all 持续向前读取，直到越过起点或无法验证下一页")
+        command.add_argument("--progress", action="store_true", help="向标准错误输出翻页进度和最早日期")
     find.add_argument("--text", required=True, metavar="关键词", help="不区分大小写的字面匹配")
     find.add_argument("--context", type=int, default=2, metavar="N", help="每个命中前后各保留几条，默认 2，可设为 0")
     find.add_argument("--limit", type=positive_int, metavar="N", help="只返回最近 N 条命中及其上下文")
@@ -993,7 +1078,8 @@ def main():
                 result = list_chats(kind, args.query.strip() if args.query else None, args.limit)
             else:
                 kind = "group" if args.group is not None else "contact"
-                result = read_history(getattr(args, kind), args.start, args.end, kind=kind, max_pages=args.max_pages)
+                result = read_history(getattr(args, kind), args.start, args.end, kind=kind,
+                                      max_pages=args.max_pages, progress=args.progress)
         if args.command == "find":
             result = find_messages(result, args.text, args.context, args.limit)
         if not listing and args.format == "text":

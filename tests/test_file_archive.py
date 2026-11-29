@@ -41,6 +41,38 @@ class ArchiveTest(unittest.TestCase):
     def lookup(self):
         return archive["lookup"](self.root, "group", self.name, self.start, None, self.now.date())
 
+    def test_disjoint_sync_ranges_route_only_gaps_and_open_days_to_live_search(self):
+        first = date(2026, 11, 20)
+        self.sync(first, first)
+        folder = Path(self.sync(self.start)["folder"])
+        manifest = json.loads((folder / "_sync.json").read_text())
+        synced = [["2026-11-20", "2026-11-20"], ["2026-11-23", "2026-11-24"]]
+        self.assertEqual(manifest["synced_ranges"], synced)
+        self.assertEqual(manifest["provisional"], {"2026-11-25": self.now.isoformat(timespec="seconds")})
+
+        result = archive["lookup"](self.root, "group", self.name, first, None, self.now.date())
+        self.assertEqual(result["synced_ranges"], synced)
+        self.assertEqual(result["name"], self.name)
+        self.assertEqual(result["live_ranges"], [["2026-11-21", "2026-11-22"], ["2026-11-25", "2026-11-25"]])
+        self.assertEqual(result["empty"], [["2026-11-20", "2026-11-20"], ["2026-11-24", "2026-11-24"]])
+        self.assertEqual([Path(p).stem for p in result["files"]], ["2026-11-23", "2026-11-25"])
+
+    def test_legacy_manifest_and_lost_file_route_correctly_without_writing_on_lookup(self):
+        folder = Path(self.sync(self.start)["folder"])
+        path = folder / "_sync.json"
+        manifest = json.loads(path.read_text())
+        for key in ("synced_ranges", "provisional"):
+            del manifest[key]
+        path.write_text(json.dumps(manifest))
+        before = path.stat().st_mtime_ns
+        (folder / "2026-11-23.txt").unlink()
+        result = self.lookup()
+        self.assertEqual(result["synced_ranges"], [["2026-11-24", "2026-11-24"]])
+        self.assertEqual(result["live_ranges"], [["2026-11-23", "2026-11-23"], ["2026-11-25", "2026-11-25"]])
+        self.assertEqual(before, path.stat().st_mtime_ns)
+        unknown = archive["lookup"](self.root, "group", "另一个群", self.start, None, self.now.date())
+        self.assertEqual(unknown["live_ranges"], [["2026-11-23", "2026-11-25"]])
+
     def test_midweek_resume_seals_open_day_and_preserves_original_layout(self):
         folder = Path(self.sync(self.start)["folder"])
         first_file = folder / "2026-11-23.txt"

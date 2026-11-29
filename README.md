@@ -27,7 +27,7 @@ npx skills add 1316151417/wecom-local --skill wecom-local-file -g
 
 > 查一下「项目群」本周最后一次提到“回滚”的消息，带上前后各两条原文。
 
-安装 `wecom-local-file` 后，可以说“把「项目群」从 11 月 23 日开始同步到本地”，以后只需说“更新「项目群」的本地档案”。用“在已同步的「项目群」里查回滚”即可离线检索。每日文本保存在 `~/.wecom-local/history/` 的 `groups/` 和 `contacts/` 下。
+安装 `wecom-local-file` 后，查聊天记录会优先检索本地已覆盖的日期，其余日期从企微实时查。要保存记录，可以说“把「项目群」11 月 23 日到 27 日的消息同步到本地”。每个会话的每日文本和同步状态文件 `_sync.json` 都在 `~/.wecom-local/history/` 的 `groups/` 或 `contacts/` 下。
 
 也可以从仓库根目录运行脚本。
 

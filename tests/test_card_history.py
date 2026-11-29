@@ -1,5 +1,6 @@
 import runpy
 import unittest
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
@@ -16,6 +17,7 @@ class CardHistoryTest(unittest.TestCase):
         self.enterContext(patch.dict(tool["parse_row"].__globals__, {
             "row_contents": lambda row: row,
             "get": lambda element, name: element.get(name),
+            "element_fields": lambda element: (element["Role"], element.get("Value"), element.get("Title")),
         }))
         self.enterContext(patch.object(
             tool["AX"], "AXUIElementCopyParameterizedAttributeValue",
@@ -52,17 +54,6 @@ class CardHistoryTest(unittest.TestCase):
         merged = tool["merge_older"](older, [older[0], rendered], today)
         self.assertEqual(merged[1].display_text, rendered.display_text)
 
-    def test_same_native_row_can_expand_from_a_title_to_a_full_invitation(self):
-        row = tool["Row"]
-        first = row("同事", "09:00", "旧消息", [])
-        compact = row("同事", "09:01", "周会", [])
-        full = row("同事", "09:01", "周会邀请与地址", [], display_text="[会议]\n周会", checked=True)
-        overlap = tool["common_rows"](["a", "b"], ["b"])
-        self.assertEqual(overlap, 1)
-        result = tool["merge_older"]([first, compact], [full], date(2026, 11, 29), overlap)
-        self.assertEqual(result, [first, full])
-        self.assertEqual(tool["common_rows"](["a", "b", "c"], ["b", "different"]), 0)
-
     def test_a_static_quote_stays_separate_from_the_reply(self):
         row = tool["parse_row"]([
             {"Role": "AXStaticText", "Value": "同事："},
@@ -71,6 +62,21 @@ class CardHistoryTest(unittest.TestCase):
         ])
         self.assertEqual(row.quoted_text, ["[图片]请看这里"])
         self.assertEqual(row.text, "收到")
+
+    def test_reordered_reply_with_a_reaction_keeps_three_distinct_fields(self):
+        rect = tool["Quartz"].CGRectMake
+        body = {"Role": "AXTextArea", "Value": "答复", "rect": rect(26, 90, 110, 24), "size": 14}
+        badge = {"Role": "AXTextArea", "Value": "小陈", "rect": rect(24, 133, 90, 16), "size": 13}
+        button = {"Role": "AXButton", "rect": rect(23, 131, 20, 20)}
+        quote = {"Role": "AXTextArea", "Value": "引用", "rect": rect(41, 59, 164, 20), "size": 13}
+        author = {"Role": "AXStaticText", "Value": "同事："}
+        with patch.dict(tool["parse_row"].__globals__, {
+            "frame": lambda e: e.get("rect"), "text_size": lambda e: e["size"],
+            "mixed_post_text": lambda _row, _els, _parts, display: display,
+        }):
+            for elements in ([badge, button, author, quote, body], [author, body, button, quote, badge]):
+                parsed = tool["parse_row"](elements, visible_layout=True)
+                self.assertEqual((parsed.text, parsed.quoted_text, parsed.reaction_names), ("答复", ["引用"], ("小陈",)))
 
     def test_mixed_post_marks_a_gap_between_body_paragraphs(self):
         rect = tool["Quartz"].CGRectMake
@@ -100,6 +106,91 @@ class CardHistoryTest(unittest.TestCase):
         self.assertEqual(list(days), ["2025-12-31", "2026-01-01"])
         for msg in messages:
             self.assertEqual(days[msg["date"]], [tool["transcript"]({**history, "messages": [msg]})])
+
+
+class HistoryPagingTest(unittest.TestCase):
+    def history(self, pages, source, max_pages=8, newer_pages=0):
+        pages = iter(pages)
+        parsed = []
+
+        def parse(element):
+            parsed.append(element)
+            return source[element]
+
+        def scroll(_element, _attribute, value):
+            nonlocal newer_pages
+            if value == 1.0:
+                newer_pages -= 1
+            return True
+
+        def visible(_area, _bar, elements, rows, *_dates):
+            for i, element in enumerate(elements):
+                if element == "meeting" and not rows[i].checked:
+                    rows[i] = replace(rows[i], text="周会邀请与地址", display_text="[会议]\n周会", checked=True)
+
+        with patch.dict(tool["read_history"].__globals__, {
+            "connect": lambda: (None, None, None), "open_chat": lambda *_: None,
+            "chat_controls": lambda *_: ("area", "table", "bar"),
+            "get": lambda _, attr: True if attr == "Enabled" else (0.8 if newer_pages else 1.0),
+            "table_rows": lambda _: [newer_pages] if newer_pages else next(pages), "set_value": scroll,
+            "parse_row": parse, "read_row_details": visible,
+        }), patch.object(tool["time"], "sleep"):
+            result = tool["read_history"]("群", date(2026, 9, 1), date(2026, 9, 2), kind="group", max_pages=max_pages)
+        return result, parsed
+
+    def test_cumulative_pages_parse_each_native_row_once_and_keep_duplicates_and_rendered_cards(self):
+        row = tool["Row"]
+        source = {"boundary": row("同事", "2026-08-31 23:59", "之前", []),
+                  "first": row("同事", "2026-09-01 12:00", "相同", []),
+                  "repeat": row("同事", None, "相同", []),
+                  "meeting": row("同事", "2026-09-02 12:00", "周会", [])}
+        pages = [["meeting"], ["repeat", "meeting"], ["first", "repeat", "meeting"], list(source)]
+        result, parsed = self.history(pages, source)
+        self.assertTrue(result["complete"])
+        self.assertCountEqual(parsed, source.keys())
+        messages = result["messages"]
+        self.assertEqual([m["text"] for m in messages], ["相同", "相同", "周会邀请与地址"])
+        self.assertTrue(messages[1]["time_inferred"])
+        self.assertEqual(messages[-1]["display_text"], "[会议]\n周会")
+
+    def test_recreated_rows_require_verified_content_overlap(self):
+        row = tool["Row"]
+        source = {k: row("同事", "2026-09-02 10:00", k, []) for k in ("a", "b", "c", "x")}
+        source.update(A=source["a"], B=source["b"], boundary=row("同事", "2026-08-31 12:00", "之前", []))
+        result, _ = self.history([["a", "b", "c"], ["boundary", "A", "B"]], source)
+        self.assertTrue(result["complete"])
+        self.assertEqual([m["text"] for m in result["messages"]], ["a", "b", "c"])
+        result, _ = self.history([["a", "b", "c"], ["boundary", "x"]], source)
+        self.assertFalse(result["complete"])
+
+    def test_short_range_in_a_preloaded_table_only_parses_the_needed_tail(self):
+        row = tool["Row"]
+        source = {i: row("同事", "2026-08-31 12:00", str(i), []) for i in range(500)}
+        source[498] = row("同事", "2026-09-01 09:15", "开始", [])
+        source[499] = row("同事", None, "回复", [])
+        result, parsed = self.history([list(source)], source)
+        self.assertTrue(result["complete"])
+        self.assertLessEqual(len(parsed), 64)
+        self.assertEqual([m["time"] for m in result["messages"]], ["09:15", "09:15"])
+
+    def test_archive_can_cross_80_verified_pages_and_a_bounded_read_stops(self):
+        row = tool["Row"]
+        source = {i: row("同事", "2026-09-01 12:00", str(i), []) for i in range(82)}
+        source[0] = row("同事", "2026-08-31 23:59", "起点之前", [])
+        pages = [list(range(i, 82)) for i in reversed(range(82))]
+        result, _ = self.history(pages, source, max_pages=80)
+        self.assertFalse(result["complete"])
+        result, parsed = self.history(pages, source, max_pages=tool["page_limit"]("all"))
+        self.assertTrue(result["complete"])
+        self.assertCountEqual(parsed, source.keys())
+
+    def test_reaching_latest_does_not_spend_the_older_page_budget(self):
+        row = tool["Row"]
+        source = {"new": row("同事", "2026-09-01 12:00", "消息", []),
+                  "boundary": row("同事", "2026-08-31 23:59", "之前", [])}
+        result, parsed = self.history([["new"], ["boundary", "new"]], source, max_pages=1, newer_pages=85)
+        self.assertTrue(result["complete"])
+        self.assertCountEqual(parsed, source.keys())
 
 
 if __name__ == "__main__":

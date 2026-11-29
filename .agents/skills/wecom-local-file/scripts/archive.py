@@ -31,9 +31,12 @@ def read_wecom(*args):
             break
     else:
         raise ValueError("同步需要配套安装 wecom-local skill。")
-    call = subprocess.run([str(script), *args], text=True, capture_output=True)
+    command = [str(script), *args]
+    if args[0] == "history":
+        command.extend(("--progress", "--max-pages", "all"))
+    call = subprocess.run(command, text=True, stdout=subprocess.PIPE)
     if call.returncode not in (0, 3):
-        raise ValueError(call.stderr.strip() or f"wecom-local 退出码 {call.returncode}")
+        raise ValueError(f"wecom-local 退出码 {call.returncode}")
     result = json.loads(call.stdout)
     if call.returncode == 3 and result.get("complete") is not False:
         raise ValueError("wecom-local 返回了不一致的读取状态。")
@@ -53,7 +56,11 @@ def atomic_write(path, content):
 
 
 def save_state(folder, state):
-    atomic_write(folder / "_sync.json", json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    manifest = dict(state)
+    days = manifest.pop("days")
+    summary = coverage(folder, state, sorted(days))
+    manifest.update(synced_ranges=summary["synced_ranges"], provisional=summary["provisional"], days=days)
+    atomic_write(folder / "_sync.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
 
 
 def folder_name(name):
@@ -145,7 +152,7 @@ def window(start, end, state, today):
 
 
 def coverage(folder, state, days):
-    files, missing, empty, provisional = [], [], [], {}
+    files, synced, missing, empty, provisional = [], [], [], [], {}
     for day in days:
         record = state["days"].get(day)
         path = folder / (day + ".txt")
@@ -156,9 +163,12 @@ def coverage(folder, state, days):
             files.append(str(path))
         else:
             empty.append(day)
-        if not record["sealed"]:
+        if record["sealed"]:
+            synced.append(day)
+        else:
             provisional[day] = record["as_of"]
-    return {"files": files, "missing": ranges(missing), "empty": ranges(empty), "provisional": provisional}
+    return {"synced_ranges": ranges(synced), "live_ranges": ranges(sorted([*missing, *provisional])),
+            "files": files, "missing": ranges(missing), "empty": ranges(empty), "provisional": provisional}
 
 
 def read_days(read, kind, name, span):
@@ -262,11 +272,12 @@ def lookup(root, kind, query, start, end, today):
         folder, state = select_archive(archives(root / KINDS[kind]), kind, query)
         if state is not None:
             days = window(start, end, state, today)
-            return {"archived": True, "folder": str(folder), "start": days[0], "end": days[-1],
+            return {"archived": True, "name": state["name"], "folder": str(folder), "start": days[0], "end": days[-1],
                     **coverage(folder, state, days)}
-    result = {"archived": False, "query": query}
+    result = {"archived": False, "query": query, "synced_ranges": []}
     if start is not None:
-        result["missing"] = ranges(window(start, end, None, today))
+        days = window(start, end, None, today)
+        result["missing"] = result["live_ranges"] = [[days[0], days[-1]]]
     return result
 
 
