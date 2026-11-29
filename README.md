@@ -8,16 +8,16 @@ macOS 上的企业微信聊天记录工具，支持按日期查看单聊和群�
 ## 安装
 
 1. 在 Mac 上登录企业微信，安装 Node.js（提供 `npx`）和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。
-2. 在「系统设置 → 隐私与安全性 → 辅助功能」中，授权 Codex 或运行脚本的终端。
-3. 运行以下命令，将 skill 安装到 Codex。
+2. 在「系统设置 → 隐私与安全性 → 辅助功能」中，为运行脚本的应用或终端开启权限。
+3. 在终端运行以下命令，按提示选择要安装此 skill 的 agent。
 
 ```sh
-npx skills add 1316151417/wecom-local --skill wecom-local -a codex -g
+npx skills add 1316151417/wecom-local --skill wecom-local -g
 ```
 
 ## 使用
 
-在 Codex 中用自然语言查询。
+在安装了此 skill 的 agent 中直接提问。
 
 > 查一下「项目群」本周最后一次提到“回滚”的消息，带上前后各两条原文。
 
