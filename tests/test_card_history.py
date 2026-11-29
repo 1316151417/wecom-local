@@ -97,6 +97,37 @@ class CardHistoryTest(unittest.TestCase):
         ])
         self.assertEqual(row.display_text, "[文件]清单.xlsx\n6K")
 
+    def test_call_duration_card_uses_its_label_and_icon_on_either_side(self):
+        rect = tool["Quartz"].CGRectMake
+        row = {"rect": rect(0, 0, 1000, 48)}
+        icon = {"Role": "AXImage", "rect": rect(23, 15, 18, 18)}
+        label = {"Role": "AXStaticText", "Value": "通话时长03:04", "rect": rect(46, 14, 92, 20)}
+        with patch.dict(tool["parse_row"].__globals__, {
+            "frame": lambda e: e["rect"], "row_contents": lambda _: [icon, label],
+        }):
+            def check(expected):
+                parsed = tool["parse_row"](row, visible_layout=True)
+                self.assertEqual(parsed.display_text, "通话时长03:04")
+                self.assertEqual(parsed.side, expected)
+            check("left")
+            icon["rect"], label["rect"] = rect(959, 15, 18, 18), rect(862, 14, 92, 20)
+            check("right")
+            icon["rect"] = rect(959, 90, 18, 18)
+            check(None)
+
+    def test_identical_multiscreen_post_has_a_different_sender_side_in_each_chat(self):
+        rect = tool["Quartz"].CGRectMake
+        row = {"rect": rect(0, 0, 1000, 1974)}
+        parts = [{"Role": "AXTextArea", "Value": value} for value in ("问题说明", "补充说明")]
+        with patch.dict(tool["parse_row"].__globals__, {
+            "frame": lambda e: e["rect"], "row_contents": lambda _: parts,
+        }):
+            for x, expected in ((24, "left"), (104, "right"), (60, None)):
+                parts[0]["rect"], parts[1]["rect"] = rect(x, 16, 287, 44), rect(x, 1243, 869, 44)
+                parsed = tool["parse_row"](row, visible_layout=True)
+                self.assertEqual(parsed.side, expected)
+                self.assertEqual(parsed.text, "问题说明\n补充说明")
+
     def test_daily_export_preserves_transcripts_and_their_full_dates(self):
         message = {"sender": "小陈", "date": "2025-12-31", "time": "9:00", "time_inferred": False,
                    "text": "多行正文\n\n小陈 01-01 10:00\n仍属于正文", "quoted_text": ["原话"]}
@@ -183,6 +214,20 @@ class HistoryPagingTest(unittest.TestCase):
             self.assertEqual(sample.size.height, 23)
             capture.reset_mock()
             tool["rendered_media_side"](17, quartz.CGRectMake(100, 85, 600, 32), viewport)
+            capture.assert_not_called()
+
+    def test_multiscreen_image_samples_only_the_visible_message_area(self):
+        quartz = tool["Quartz"]
+        viewport = quartz.CGRectMake(0, 100, 1000, 513)
+        with patch.object(quartz, "CGWindowListCreateImage", return_value=None) as capture:
+            for y in (120, -800):
+                tool["rendered_media_side"](17, quartz.CGRectMake(0, y, 1000, 1974), viewport)
+                sample = capture.call_args.args[0]
+                self.assertGreaterEqual(sample.size.height, 20)
+                self.assertGreaterEqual(sample.origin.y, max(y, 102))
+                self.assertLessEqual(quartz.CGRectGetMaxY(sample), 559)
+                capture.reset_mock()
+            tool["rendered_media_side"](17, quartz.CGRectMake(0, -1870, 1000, 1974), viewport)
             capture.assert_not_called()
 
     def test_timestamp_above_short_image_is_excluded_only_when_its_frame_is_in_the_row(self):

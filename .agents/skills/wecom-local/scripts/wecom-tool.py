@@ -531,7 +531,7 @@ def reaction_badges(elements, bodies, buttons, visible_layout):
 
 
 def parse_row(row, *, visible_layout=False):
-    sender = time_label = None
+    sender = time_label = side = None
     bodies = []
     components = {}
     reaction_buttons = set()
@@ -592,6 +592,10 @@ def parse_row(row, *, visible_layout=False):
             # Multiple text runs in a mixed-media post belong to the same body.
             text = "\n".join(v for _, _, v in bodies)
             display = "\n".join(inline_text(e, v) for _, e, v in bodies)
+            if visible_layout and not sender:
+                rects = [frame(el) for _, el, _ in bodies]
+                if all(r is not None for r in rects) and max(r.origin.x for r in rects) - min(r.origin.x for r in rects) <= 3:
+                    side = content_side(row, rects)
         if len(bodies) == 1 and not has_quote_author:
             for i, label in static_labels:
                 if tag := explicit_tag(label):
@@ -610,6 +614,15 @@ def parse_row(row, *, visible_layout=False):
         display = "".join(components.values())
         # Flat cards sometimes expose their type and caption as sibling labels.
         labels = [(i, s) for i, s in static_labels if s.strip() and not TIME_LABEL.fullmatch(s.strip())]
+        if (icons and len(components) == 1 and len(labels) == 1
+                and re.fullmatch(r"通话时长\s*(?:\d+:)?\d+:\d{2}", labels[0][1].strip())):
+            index, caption = labels[0]
+            if visible_layout and not sender:
+                icon = frame(elements[next(iter(components))])
+                label = frame(elements[index])
+                if icon and label and abs(Quartz.CGRectGetMidY(icon) - Quartz.CGRectGetMidY(label)) <= 3:
+                    side = content_side(row, [icon, label])
+            return Row(sender, time_label, None, [], side=side, display_text=caption)
         # Rendered rich cards have separate multiline body and footer labels.
         # Offscreen cells may expose only the sender and time.
         tag = next((t for _, s in labels if (t := explicit_tag(s))), None)
@@ -622,7 +635,7 @@ def parse_row(row, *, visible_layout=False):
             captions = [components[i] for i in sorted(components)]
             display = tagged_caption(tag, captions) if tag else "\n".join(captions).replace(OBJECT, UNSUPPORTED)
     return Row(
-        sender, time_label, text, quotes,
+        sender, time_label, text, quotes, side=side,
         display_text=display if display and display != text else None,
         reaction_names=reaction_names,
     )
@@ -646,6 +659,16 @@ def bubble_side(row_rect, body_rect):
     if 0 <= left <= 36 and right > 36 and right - left > 24:
         return "left"
     return None
+
+
+def content_side(row, rects):
+    bounds = frame(row)
+    if bounds is None or not all(Quartz.CGRectContainsRect(bounds, rect) for rect in rects):
+        return None
+    content = rects[0]
+    for rect in rects[1:]:
+        content = Quartz.CGRectUnion(content, rect)
+    return bubble_side(bounds, content)
 
 
 def standalone_image_side(element, bounds, time_label):
@@ -735,9 +758,14 @@ def media_edge_side(pixels, width, height, stride):
 
 def rendered_media_side(window_id, bounds, viewport):
     # Exclude timestamps, adjacent rows and WeCom's floating bottom button.
-    top = int(max(bounds.origin.y + bounds.size.height * 0.25, viewport.origin.y + 2)) + 1
-    bottom = int(min(bounds.origin.y + bounds.size.height * 0.75,
-                     Quartz.CGRectGetMaxY(viewport) - FLOATING_BUTTON_HEIGHT))
+    safe_bottom = Quartz.CGRectGetMaxY(viewport) - FLOATING_BUTTON_HEIGHT
+    y, span = bounds.origin.y, bounds.size.height
+    if span > viewport.size.height:
+        # A long post can span several screens. Sample the part actually on screen.
+        y = max(y, viewport.origin.y + 2)
+        span = min(Quartz.CGRectGetMaxY(bounds), safe_bottom) - y
+    top = int(max(y + span * 0.25, viewport.origin.y + 2)) + 1
+    bottom = int(min(y + span * 0.75, safe_bottom))
     width, height = int(bounds.size.width), bottom - top
     if (height < MIN_BUBBLE_SAMPLE_HEIGHT or width < 160 or bounds.origin.x < viewport.origin.x
             or Quartz.CGRectGetMaxX(bounds) > Quartz.CGRectGetMaxX(viewport)):
@@ -803,7 +831,7 @@ def read_row_details(area, bar, elements, rows, start_date, end_date, today, rep
             rows[index] = row
             if anchor := day_for_label(row.time_label, today):
                 message_day = anchor[0]
-            if row.sender:
+            if row.sender or row.side:
                 continue
             if not row.text:
                 side = standalone_image_side(element, bounds, visible.time_label)
