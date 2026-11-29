@@ -50,6 +50,8 @@ class Row:
     quoted_text: list[str]
     outgoing: bool = field(default=False, compare=False)
     display_text: str | None = field(default=None, compare=False)
+    checked: bool = field(default=False, compare=False)
+    reaction_names: tuple[str, ...] = field(default=(), compare=False)
 
     def identity(self):
         return self.sender, self.text, tuple(self.quoted_text)
@@ -377,6 +379,11 @@ def linked_caption(element, value):
     return rendered.substringFromIndex_(0)
 
 
+def tagged_caption(tag, captions):
+    body = "\n".join(s for s in captions if explicit_tag(s) != tag).replace(OBJECT, UNSUPPORTED)
+    return tag + ("\n" if tag == "[卡片]" and body else "") + body
+
+
 def component_text(element):
     captions = []
     kind = role(element)
@@ -393,13 +400,13 @@ def component_text(element):
         if target:
             if not captions and (title := get(element, "Title")):
                 captions.append(str(title))
-            if target not in captions:
+            if not any(target in caption.splitlines() or f" ({target})" in caption for caption in captions):
                 captions.append(target)
             return "\n".join(captions).replace(OBJECT, UNSUPPORTED)
     metadata = (get(element, key) for key in ("Description", "Title", "Help", "EmbeddedImageDescription", "Value"))
     for label in chain(metadata, captions):
         if tag := explicit_tag(label):
-            return tag + "\n".join(s.replace(OBJECT, UNSUPPORTED) for s in captions if explicit_tag(s) != tag)
+            return tagged_caption(tag, captions)
     return UNSUPPORTED + "\n".join(s.replace(OBJECT, UNSUPPORTED) for s in captions)
 
 
@@ -422,42 +429,116 @@ def text_size(element):
     return 0
 
 
-def parse_row(row):
+def event_card(kind, elements, bodies, labels, sender, time_label):
+    # The invitation is a separate text block above the embedded meeting card.
+    invitation = next((value for _, _, value in bodies if "\n" in value), None) if len(bodies) > 1 else None
+    parts = [(i, value) for i, _, value in bodies if value != invitation]
+    parts.extend((i, value) for i, value in labels if value != kind and not TIME_LABEL.fullmatch(value.strip()))
+    parts.extend((i, "会议记录") for i, el in enumerate(elements) if get(el, "Title") == "会议记录")
+    # The AX tree can list a value before its field label. Use the visible layout.
+    positioned = [(frame(elements[i]), value) for i, value in sorted(parts)]
+    if all(rect is not None for rect, _ in positioned):
+        positioned.sort(key=lambda p: (p[0].origin.y, p[0].origin.x))
+    lines = [f"[{kind}]"]
+    while positioned:
+        rect, value = positioned.pop(0)
+        line = [(rect.origin.x if rect else 0, value)]
+        while rect and positioned and positioned[0][0] and abs(positioned[0][0].origin.y - rect.origin.y) <= 3:
+            other, caption = positioned.pop(0)
+            line.append((other.origin.x, caption))
+        lines.append(" ".join(v for _, v in sorted(line)))
+    if invitation:
+        lines.insert(0, invitation)
+    return Row(sender, time_label, invitation or (bodies[0][2] if bodies else None), [],
+               display_text="\n".join(lines).replace(OBJECT, UNSUPPORTED))
+
+
+def mixed_post_text(row, elements, body_parts, display):
+    """Mark substantial unrepresented space between laid-out controls without guessing its type."""
+    bounds = frame(row)
+    if bounds is None or bounds.size.height < 64:
+        return display
+    frames = [frame(element) for element in elements]
+    if any(frames[i] is None or not Quartz.CGRectContainsRect(bounds, frames[i]) for i, _, _ in body_parts):
+        return display
+    edge = Quartz.CGRectGetMinY(bounds)
+    bottom = Quartz.CGRectGetMaxY(bounds)
+    spans = sorted((Quartz.CGRectGetMinY(rect), Quartz.CGRectGetMaxY(rect)) for rect in frames if rect)
+    gaps = []
+    for top, end in [*spans, (bottom, bottom)]:
+        if top > bottom or end < Quartz.CGRectGetMinY(bounds):
+            return display  # A recycled child still has a frame from another row.
+        if top - edge >= 64:
+            gaps.append((edge, UNSUPPORTED))
+        edge = max(edge, end)
+    if not gaps:
+        return display
+    parts = [(Quartz.CGRectGetMinY(frames[i]), inline_text(el, value)) for i, el, value in body_parts]
+    return "\n".join(value for _, value in sorted(parts + gaps))
+
+
+def parse_row(row, *, visible_layout=False):
     sender = time_label = None
     bodies = []
     components = {}
-    receipt_buttons = set()
+    reaction_buttons = set()
     static_labels = []
+    icons = set()
     elements = list(row_contents(row))
     for index, element in enumerate(elements):
         kind = role(element)
         value = get(element, "Value")
         if kind == "AXButton" and not get(element, "Title"):
-            receipt_buttons.add(index)
+            reaction_buttons.add(index)
         if kind == "AXButton" and sender is None and not bodies:
             title = get(element, "Title")
             if title and title != "按钮":
                 sender = re.sub(r"\s*\(\d{5,}\)$", "", title)
         if not bodies and kind in ("AXStaticText", "AXText") and isinstance(value, str):
-            time_label = time_label or TIME_LABEL.match(value.strip())
+            time_label = time_label or TIME_LABEL.fullmatch(value.strip())
         if kind == "AXTextArea" and isinstance(value, str) and value:
             bodies.append((index, element, value))
         elif kind in ("AXImage", "AXGroup", "AXLink"):
             components[index] = component_text(element)
+            if kind == "AXImage":
+                icons.add(get(element, "Description") or "")
         elif kind == "AXStaticText" and isinstance(value, str) and value:
             static_labels.append((index, value))
 
-    # A smaller label beside the untitled read-receipt button can follow the actual body.
+    time_label = time_label[0] if time_label else None
+    label_values = {value for _, value in static_labels}
+    if "日程" in label_values and "bubble schedule bg" in icons:
+        return event_card("日程", elements, bodies, static_labels, sender, time_label)
+    if "会议" in label_values and any(icon.startswith("meeting mini ") for icon in icons):
+        return event_card("会议", elements, bodies, static_labels, sender, time_label)
+    if any(icon.startswith("file ") for icon in icons):
+        labels = [value for _, value in static_labels if not TIME_LABEL.fullmatch(value.strip())]
+        if labels:
+            return Row(sender, time_label, None, [], display_text=tagged_caption("[文件]", labels))
+
+    # A small label beside the emoji reaction button lists the participants.
+    reaction_names = ()
     has_quote_author = any(v.rstrip().endswith((":", "：")) for _, v in static_labels)
-    if len(bodies) > 1 and not has_quote_author and any(i + 1 in receipt_buttons for i, _, _ in bodies):
+    if len(bodies) > 1 and not has_quote_author and any(i + 1 in reaction_buttons for i, _, _ in bodies):
         sizes = {i: text_size(e) for i, e, _ in bodies}
         largest = max(sizes.values())
-        bodies = [b for b in bodies if not (b[0] + 1 in receipt_buttons and 0 < sizes[b[0]] < largest)]
+        badges = {i for i, _, _ in bodies if i + 1 in reaction_buttons and 0 < sizes[i] < largest}
+        reaction_names = tuple(v for i, _, v in bodies if i in badges)
+        bodies = [b for b in bodies if b[0] not in badges]
     text = None
-    quotes = [v for _, _, v in bodies[:-1]]
+    quotes = []
     if bodies:
         index, element, text = bodies[-1]
         display = inline_text(element, text)
+        if has_quote_author:
+            quotes = [v for _, _, v in bodies[:-1]]
+            if not quotes:
+                author_index = next(i for i, v in static_labels if v.rstrip().endswith((":", "：")))
+                quotes = [v for i, v in static_labels if author_index < i < index and not TIME_LABEL.fullmatch(v.strip())]
+        elif len(bodies) > 1:
+            # Multiple text runs in a mixed-media post belong to the same body.
+            text = "\n".join(v for _, _, v in bodies)
+            display = "\n".join(inline_text(e, v) for _, e, v in bodies)
         if len(bodies) == 1 and not has_quote_author:
             for i, label in static_labels:
                 if tag := explicit_tag(label):
@@ -465,6 +546,13 @@ def parse_row(row):
         if len(bodies) == 1 and not has_quote_author and components:
             components[index] = display
             display = "".join(components[i] for i in sorted(components))
+        if not has_quote_author and not components and "://" in text:
+            hosts = {s.casefold() for s in re.findall(r"https?://([^/\s?#]+)", text, re.I)}
+            preview = [v.strip() for _, v in static_labels if not TIME_LABEL.fullmatch(v.strip())]
+            if any(v.casefold() in hosts for v in preview):
+                display += "\n" + tagged_caption("[链接卡片]", preview)
+        if visible_layout and (has_quote_author or not components):
+            display = mixed_post_text(row, elements, bodies[-1:] if has_quote_author else bodies, display)
     else:
         display = "".join(components.values())
         # Flat cards sometimes expose their type and caption as sibling labels.
@@ -475,13 +563,15 @@ def parse_row(row):
         if not tag and sender and len(labels) >= 2:
             if all("\n" in s.strip() for _, s in (labels[0], labels[-1])):
                 tag = "[卡片]"
-        if tag:
-            components.update((i, linked_caption(elements[i], s)) for i, s in labels if explicit_tag(s) != tag)
-            caption = "\n".join(components[i] for i in sorted(components)).replace(OBJECT, UNSUPPORTED)
-            display = tag + ("\n" if tag == "[卡片]" and caption else "") + caption
+        # Some notifications expose their entire body as a single multiline label.
+        if tag or (sender and not components and any("\n" in s.strip() for _, s in labels)):
+            components.update((i, linked_caption(elements[i], s)) for i, s in labels)
+            captions = [components[i] for i in sorted(components)]
+            display = tagged_caption(tag, captions) if tag else "\n".join(captions).replace(OBJECT, UNSUPPORTED)
     return Row(
-        sender, time_label[0] if time_label else None, text, quotes,
+        sender, time_label, text, quotes,
         display_text=display if display and display != text else None,
+        reaction_names=reaction_names,
     )
 
 
@@ -501,38 +591,66 @@ def right_aligned_body(row_rect, body_rect):
     return 0 <= right <= 36 and left > 36 and left - right > 24
 
 
-def mark_outgoing_rows(area, bar, elements, rows):
+def read_row_details(area, bar, elements, rows, start_date, end_date, today):
     viewport = frame(area)
     position = get(bar, "Value")
     if viewport is None:
         return
     moved = False
+    message_day = None
     try:
         for index, (element, row) in enumerate(zip(elements, rows)):
-            if row.sender is not None or not row.text:
+            anchor = day_for_label(row.time_label, today)
+            if anchor:
+                message_day = anchor[0]
+            if message_day is None or not start_date <= message_day <= end_date:
+                continue
+            if row.checked:
                 continue
             bounds = frame(element)
             if bounds is None:
                 continue
             # Offscreen AX cells can report zero-width or recycled text frames.
-            if not Quartz.CGRectIntersectsRect(bounds, viewport):
+            top = Quartz.CGRectMake(bounds.origin.x, bounds.origin.y, bounds.size.width,
+                                    min(bounds.size.height, viewport.size.height - 2))
+            if not Quartz.CGRectContainsRect(viewport, top):
                 if position is None:
                     continue
                 # Reveal a viewport of adjacent rows together.
-                bounds.size.height = max(bounds.size.height, viewport.size.height - 2)
-                target = AX.AXValueCreate(AX.kAXValueCGRectType, bounds)
+                top.size.height = viewport.size.height - 2
+                target = AX.AXValueCreate(AX.kAXValueCGRectType, top)
                 if not set_value(area, "MakeScreenRectVisible", target):
                     continue
                 moved = True
+                # The table scrolls before its recycled cells finish laying out their children.
+                time.sleep(0.035)
                 bounds = frame(element)
             if bounds is None or not Quartz.CGRectIntersectsRect(bounds, viewport):
                 continue
-            bodies = [item for item in row_contents(element) if role(item) == "AXTextArea" and get(item, "Value") == row.text]
-            if not bodies:
+            visible = parse_row(element, visible_layout=True)
+            if (row.sender and visible.sender and row.sender != visible.sender) or not compatible_times(row, visible, today):
                 continue
-            body = frame(bodies[-1])
-            if body is not None and Quartz.CGRectContainsRect(bounds, body) and right_aligned_body(bounds, body):
-                rows[index] = replace(row, outgoing=True)
+            row = replace(visible, time_label=row.time_label or visible.time_label, checked=True)
+            rows[index] = row
+            if anchor := day_for_label(row.time_label, today):
+                message_day = anchor[0]
+            if row.sender or not row.text:
+                continue
+            for item in row_contents(element):
+                body_text = role(item) == "AXTextArea" and get(item, "Value") == row.text
+                quote_box = row.quoted_text and role(item) == "AXButton" and get(item, "Title") == "按钮"
+                if not (body_text or quote_box):
+                    continue
+                body = frame(item)
+                if body is None or not Quartz.CGRectContainsRect(bounds, body):
+                    continue
+                if right_aligned_body(bounds, body):
+                    rows[index] = replace(row, outgoing=True)
+                    break
+                if (body_text and abs(Quartz.CGRectGetMidX(bounds) - Quartz.CGRectGetMidX(body)) < 6
+                        and ("撤回了一条消息" in row.text or "加入了群聊" in row.text)):
+                    rows[index] = replace(row, sender="系统")
+                    break
     finally:
         if moved:
             set_value(bar, "Value", position)
@@ -560,7 +678,21 @@ def day_for_label(label, today):
     return resolved, clock
 
 
-def merge_older(older, newer):
+def compatible_times(left, right, today):
+    if not left.time_label or not right.time_label or left.time_label == right.time_label:
+        return True
+    return day_for_label(left.time_label, today) == day_for_label(right.time_label, today)
+
+
+def common_rows(older, newer):
+    """The same AXRow references survive prepending in WeCom's cumulative table."""
+    if not newer or newer[0] not in older:
+        return 0
+    suffix = older[older.index(newer[0]):]
+    return len(suffix) if suffix == newer[:len(suffix)] else 0
+
+
+def merge_older(older, newer, today, common=0):
     """Merge overlapping windows by order, retaining repeated messages."""
     left = [item.identity() for item in older]
     right = [item.identity() for item in newer]
@@ -568,17 +700,21 @@ def merge_older(older, newer):
         return None
     # A single row is enough only when both snapshots contain that row alone.
     minimum = 1 if len(left) == len(right) == 1 else 2
-    for length in range(min(len(left), len(right)), minimum - 1, -1):
-        if left[-length:] != right[:length]:
+    for length in ([common] if common else range(min(len(left), len(right)), minimum - 1, -1)):
+        if not common and left[-length:] != right[:length]:
             continue
         overlap = []
         for old, new in zip(older[-length:], newer[:length]):
+            if not common and not compatible_times(old, new, today):
+                break
             displays = [s for s in (old.display_text, new.display_text) if s]
             # Two fully rendered cards from the same sender can have different bodies.
-            if len(displays) == 2 and all(s.startswith("[卡片]\n") for s in displays) and displays[0] != displays[1]:
+            if not common and len(displays) == 2 and all(s.startswith("[卡片]\n") for s in displays) and displays[0] != displays[1]:
                 break
             display = max(displays, key=lambda s: len(s.replace(UNSUPPORTED, "")), default=None)
-            overlap.append(replace(old if old.time_label else new, outgoing=old.outgoing or new.outgoing, display_text=display))
+            base = new if new.checked or (not old.text and new.text) else old
+            overlap.append(replace(base, time_label=old.time_label or new.time_label, outgoing=old.outgoing or new.outgoing,
+                                   display_text=base.display_text if base.checked else display))
         else:
             return older[:-length] + overlap + newer[length:]
     return None
@@ -607,21 +743,20 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
     else:
         raise HistoryError("达到翻页上限，无法确认会话已滚到最新消息。")
 
-    def snapshot(previous=None):
+    def snapshot(previous_elements=None):
         controls = chat_controls(window, name, kind)
         if controls is None:
             raise HistoryError("会话窗口在读取过程中改变。")
         area, table, scrollbar = controls
         elements = table_rows(table)
-        rows = [parse_row(element) for element in elements]
-        if rows == previous:
+        if elements == previous_elements:
             return None
-        mark_outgoing_rows(area, scrollbar, elements, rows)
-        return area, scrollbar, rows
+        return area, scrollbar, elements, [parse_row(element) for element in elements]
 
-    area, scrollbar, rows = snapshot()
-    previous_snapshot = rows
+    area, scrollbar, elements, rows = snapshot()
+    previous_elements = history_elements = elements
     today = datetime.now(SHANGHAI).date()
+    read_row_details(area, scrollbar, elements, rows, start_date, end_date or today, today)
     status = "尚未确认起点"
     for _ in range(max_pages + 1):
         anchors = [day_for_label(row.time_label, today) for row in rows if row.time_label]
@@ -640,19 +775,23 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
                 break
         time.sleep(0.35)
 
-        updated = wait_for(lambda: snapshot(previous_snapshot), seconds=2)
+        updated = wait_for(lambda: snapshot(previous_elements), seconds=2)
         if updated is None:
             status = "未加载更早消息，起点未确认"
             break
-        area, scrollbar, newer_snapshot = updated
-        merged = merge_older(newer_snapshot, rows)
+        area, scrollbar, elements, newer_snapshot = updated
+        merged = merge_older(newer_snapshot, rows, today, common_rows(elements, history_elements))
         if merged is None:
             status = "两次读取没有可验证的重叠，起点未确认"
             break
+        read_row_details(area, scrollbar, elements, merged, start_date, end_date or today, today)
         if merged == rows:
+            rows = merged
             status = "未加载更早消息，起点未确认"
             break
-        previous_snapshot = newer_snapshot
+        overlap = len(elements) + len(rows) - len(merged)
+        history_elements = elements + history_elements[overlap:]
+        previous_elements = elements
         rows = merged
 
     result = []
@@ -680,6 +819,8 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
         # AX text may contain only the object replacement character for embedded content.
         if row.display_text:
             message["display_text"] = row.display_text
+        if row.reaction_names:
+            message["reaction_names"] = list(row.reaction_names)
         if not (row.text or "").replace(OBJECT, "").strip() and not (row.display_text or "").replace(UNSUPPORTED, "").strip():
             message["text_note"] = UNSUPPORTED
         result.append(message)
@@ -743,6 +884,7 @@ def transcript_block(message):
     lines = [header, body if body.strip() else UNSUPPORTED]
     for quote in message["quoted_text"]:
         lines.extend("> " + line for line in quote.replace(OBJECT, UNSUPPORTED).split("\n"))
+    lines.extend("[表情回应] " + names for names in message.get("reaction_names", ()))
     return "\n".join(lines)
 
 
@@ -816,9 +958,11 @@ def main():
     if args.command == "find" and (not args.text.strip() or args.context < 0):
         parser.error("--text 不能为空，--context 必须大于等于零")
     try:
-        # Concurrent invocations share one UI. Serialize their navigation without a lock file.
-        with open(__file__, "rb") as script:
-            fcntl.flock(script, fcntl.LOCK_EX)
+        # The repository and installed copies navigate the same user's WeCom window.
+        cache = Path.home() / "Library" / "Caches" / "wecom-local"
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (cache / "ui.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
             if listing:
                 kind = "group" if args.command == "groups" else "contact"
                 result = list_chats(kind, args.query.strip() if args.query else None, args.limit)
