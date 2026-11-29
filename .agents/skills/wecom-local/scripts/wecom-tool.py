@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["pyobjc-framework-ApplicationServices>=11,<13"]
 # ///
-"""通过 macOS 辅助功能在已登录的企业微信中查群、读取聊天记录。"""
+"""通过 macOS 辅助功能在已登录的企业微信中查看会话、读取和搜索聊天记录。"""
 
 import argparse
 import fcntl
@@ -24,6 +24,7 @@ from AppKit import NSRunningApplication
 
 
 BUNDLE_ID = "com.tencent.WeWorkMac"
+SEARCH_SECTIONS = {"group": ("群聊",), "contact": ("联系人", "外部联系人")}
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 TIME_LABEL = re.compile(
     r"^(?:(星期[一二三四五六日天]|今天|昨天|前天)\s+"
@@ -138,24 +139,23 @@ def direct_tables(panel):
             yield from (item for item in children(area) if role(item) == "AXTable")
 
 
-def chat_controls(window, group):
-    fields = [element for element in walk(window) if role(element) == "AXTextField"]
-    if len(fields) < 2 or get(fields[1], "Value") != group:
+def chat_controls(window, name, kind):
+    nodes = children(conversation_panel(window))
+    # The first text field is the search box. Group titles are editable fields.
+    # Direct chats expose metadata labels followed by the contact's display name.
+    fields = [item for item in nodes if role(item) == "AXTextField"]
+    if kind == "group":
+        if not any(get(item, "Value") == name for item in fields[1:]):
+            return None
+    else:
+        labels = [item for item in nodes if role(item) == "AXStaticText"]
+        if len(fields) != 1 or not labels or get(labels[-1], "Value") != name:
+            return None
+
+    if not any(role(item) == "AXButton" and get(item, "Help") == "添加群成员" for item in nodes):
         return None
-
-    for container in walk(window):
-        if role(container) != "AXSplitGroup":
-            continue
-        nodes = children(container)
-        fields = [item for item in nodes if role(item) == "AXTextField"]
-        if not fields or not any(get(field, "Value") == group for field in fields):
-            continue
-
-        widgets = [item for child in nodes for item in walk(child)]
-        if not any(role(item) == "AXButton" and get(item, "Help") == "添加群成员" for item in widgets):
-            continue
-
-        for area in widgets:
+    for pane in (item for item in nodes if role(item) == "AXSplitGroup"):
+        for area in walk(pane):
             if role(area) != "AXScrollArea":
                 continue
             area_items = children(area)
@@ -167,7 +167,7 @@ def chat_controls(window, group):
     return None
 
 
-def search_group_rows(app):
+def search_rows(app, kind):
     for window in get(app, "Windows") or ():
         if get(window, "Title"):
             continue
@@ -189,12 +189,12 @@ def search_group_rows(app):
                 # This footer distinguishes actual query results from the recent-search list.
                 if section is None and name.startswith("进入全局搜索"):
                     return matches
-                if section == "群聊" and name:
+                if section in SEARCH_SECTIONS[kind] and name:
                     matches.append((name, row))
     return None
 
 
-def search_groups(app, window, query):
+def search_chats(app, window, query, kind):
     panel = conversation_panel(window)
     search = next((i for i in children(panel) if role(i) == "AXTextField"), None)
     if search is None or not set_value(search, "Focused", True):
@@ -202,16 +202,16 @@ def search_groups(app, window, query):
     if get(search, "Value"):
         if not set_value(search, "Value", ""):
             raise HistoryError("未能清除上一次搜索。")
-        if wait_for(lambda: True if search_group_rows(app) is None else None) is None:
+        if wait_for(lambda: True if search_rows(app, kind) is None else None) is None:
             raise HistoryError("企微仍在展示上一次的搜索结果。")
     if not set_value(search, "Value", query):
         raise HistoryError("企微搜索框无法输入关键词。")
     # WeCom searches asynchronously and can populate groups after drawing the footer.
     time.sleep(0.55)
-    matches = wait_for(lambda: search_group_rows(app))
+    matches = wait_for(lambda: search_rows(app, kind))
     if matches == []:
-        wait_for(lambda: search_group_rows(app) or None, seconds=1.5)
-        matches = search_group_rows(app)
+        wait_for(lambda: search_rows(app, kind) or None, seconds=1.5)
+        matches = search_rows(app, kind)
     if matches is None or get(search, "Value") != query:
         raise HistoryError("未能确认企微搜索结果，请检查「消息」页面。")
     return search, matches
@@ -251,16 +251,18 @@ def click_row(application, locate_row):
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
 
 
-def list_groups(query, limit):
+def list_chats(kind, query, limit):
+    command = "groups" if kind == "group" else "contacts"
+    filter_label = "群聊" if kind == "group" else "单聊"
     application, app, window = connect()
     if query is not None:
-        search, matches = search_groups(app, window, query)
-        groups = [{"name": name} for name, _ in matches]
+        search, matches = search_chats(app, window, query, kind)
+        entries = [{"name": name} for name, _ in matches]
         set_value(search, "Value", "")
         set_value(search, "Focused", False)
-        scope = "企微搜索面板展示的「群聊」匹配项"
+        scope = "企微搜索面板展示的" + "、".join(SEARCH_SECTIONS[kind]) + "匹配项"
     else:
-        def group_filter():
+        def chat_filter():
             nav = get(conversation_panel(window), "Parent")
             for table in direct_tables(nav):
                 filters = {
@@ -269,17 +271,17 @@ def list_groups(query, limit):
                     for item in row_contents(row) if role(item) == "AXStaticText"
                 }
                 if "单聊" in filters and "群聊" in filters:
-                    return filters["群聊"]
-            raise HistoryError("找不到侧栏「群聊」筛选。可用 groups --query 关键词 搜索群。")
+                    return filters[filter_label]
+            raise HistoryError(f"找不到侧栏「{filter_label}」筛选。可用 {command} --query 关键词 查找会话。")
 
-        click_row(application, group_filter)
+        click_row(application, chat_filter)
         # The client rebuilds the conversation table after the click event.
         time.sleep(0.5)
         panel = conversation_panel(window)
         table = next(direct_tables(panel), None)
         if table is None:
-            raise HistoryError("找不到群聊会话列表。")
-        groups = []
+            raise HistoryError(f"找不到{filter_label}会话列表。")
+        entries = []
         for row in table_rows(table):
             items = list(row_contents(row))
             if not items or role(items[0]) != "AXImage" or get(items[0], "Description") == "avatar folded group":
@@ -289,33 +291,33 @@ def list_groups(query, limit):
                 entry = {"name": name}
                 if len(labels) >= 3:
                     entry["activity_label"] = get(labels[-1], "Value")
-                groups.append(entry)
-        scope = "企微「群聊」筛选中已加载的会话，不含折叠聊天内的群"
-    return {"scope": scope, "query": query, "matched": len(groups), "groups": groups[:limit]}
+                entries.append(entry)
+        scope = f"企微「{filter_label}」筛选中已加载的会话，不含折叠聊天内的会话"
+    return {"scope": scope, "query": query, "matched": len(entries), command: entries[:limit]}
 
 
-def open_group(application, app, window, group):
-    controls = chat_controls(window, group)
+def open_chat(application, app, window, name, kind):
+    controls = chat_controls(window, name, kind)
     if controls is not None:
         return controls
-    search, matches = search_groups(app, window, group)
-    if not any(name == group for name, _ in matches):
-        raise HistoryError("企微搜索中没有找到完全匹配的群聊。")
+    search, matches = search_chats(app, window, name, kind)
+    if not any(label == name for label, _ in matches):
+        raise HistoryError("企微搜索中没有找到名称和类型都匹配的会话。")
 
     def exact_row():
-        if get(search, "Value") != group:
+        if get(search, "Value") != name:
             raise HistoryError("读取前企微搜索条件已改变，请重试。")
-        results = [row for name, row in (search_group_rows(app) or ()) if name == group]
+        results = [row for label, row in (search_rows(app, kind) or ()) if label == name]
         if len(results) > 1:
-            raise HistoryError(f"找到 {len(results)} 个同名群，请先在企微打开目标群，再调用脚本。")
+            raise HistoryError(f"找到 {len(results)} 个同名会话，请先在企微打开目标会话，再调用脚本。")
         return results[0] if results else None
 
     click_row(application, exact_row)
     controls = wait_for(
-        lambda: chat_controls(window, group) if not get(search, "Value") else None
+        lambda: chat_controls(window, name, kind) if not get(search, "Value") else None
     )
     if controls is None:
-        raise HistoryError("点击搜索结果后，未能核对目标群标题和消息区。")
+        raise HistoryError("点击搜索结果后，未能核对目标会话的类型、标题和消息区。")
     return controls
 
 
@@ -379,33 +381,33 @@ def merge_older(older, newer):
     return None
 
 
-def read_history(group: str, start_date: date, end_date: date | None, *, max_pages: int = 80) -> dict:
+def read_history(name: str, start_date: date, end_date: date | None, *, kind: str, max_pages: int) -> dict:
     """Return AX-exposed message text, source labels and range verification."""
-    if not group.strip() or group != group.strip():
-        raise ValueError("请提供完整群名，且首尾不要带空格。")
+    if not name.strip() or name != name.strip():
+        raise ValueError("请提供完整会话名称，且首尾不要带空格。")
     if start_date > (end_date or datetime.now(SHANGHAI).date()):
         raise ValueError("开始日期晚于结束日期（未传结束日期时为今天）。")
     application, app, window = connect()
-    open_group(application, app, window, group)
+    open_chat(application, app, window, name, kind)
 
     for _ in range(max_pages + 1):
-        controls = chat_controls(window, group)
+        controls = chat_controls(window, name, kind)
         if controls is None:
-            raise HistoryError("群聊窗口在读取过程中改变。")
+            raise HistoryError("会话窗口在读取过程中改变。")
         area, _, bar = controls
         if get(bar, "Value") == 1.0 or get(bar, "Enabled") is False:
             break
         if not set_value(bar, "Value", 1.0):
             if AX.AXUIElementPerformAction(area, "AXScrollDownByPage") != AX.kAXErrorSuccess:
-                raise HistoryError("无法滚动到群聊的最新消息。")
+                raise HistoryError("无法滚动到会话的最新消息。")
         time.sleep(0.6)
     else:
-        raise HistoryError("达到翻页上限，无法确认群聊已滚到最新消息。")
+        raise HistoryError("达到翻页上限，无法确认会话已滚到最新消息。")
 
     def snapshot():
-        controls = chat_controls(window, group)
+        controls = chat_controls(window, name, kind)
         if controls is None:
-            raise HistoryError("群聊窗口在读取过程中改变。")
+            raise HistoryError("会话窗口在读取过程中改变。")
         area, table, scrollbar = controls
         return area, scrollbar, [parse_row(row) for row in table_rows(table)]
 
@@ -470,8 +472,50 @@ def read_history(group: str, start_date: date, end_date: date | None, *, max_pag
             }
         )
     return {
-        "group": group, "start": start_date.isoformat(), "end": end_date.isoformat() if end_date else None,
+        kind: name, "start": start_date.isoformat(), "end": end_date.isoformat() if end_date else None,
         "complete": status == "已越过起点", "coverage": status, "messages": result,
+    }
+
+
+def find_messages(history, text, context, limit):
+    messages = history["messages"]
+    needle = text.casefold()
+    hits = {}
+    for index, message in enumerate(messages):
+        fields = []
+        if needle in (message["text"] or "").casefold():
+            fields.append("text")
+        if any(needle in quote.casefold() for quote in message["quoted_text"]):
+            fields.append("quoted_text")
+        if fields:
+            hits[index] = fields
+
+    selected = list(hits)
+    if limit is not None:
+        selected = selected[-limit:]
+    windows = []
+    for index in selected:
+        start = max(0, index - context)
+        end = min(len(messages), index + context + 1)
+        if windows and start <= windows[-1][1]:
+            windows[-1] = windows[-1][0], end
+        else:
+            windows.append((start, end))
+
+    selected = set(selected)
+    excerpts = []
+    for start, end in windows:
+        excerpt = []
+        for index in range(start, end):
+            message = messages[index]
+            if index in selected:
+                message = {**message, "matched_in": hits[index]}
+            excerpt.append(message)
+        excerpts.append({"messages": excerpt})
+    return {
+        **{key: value for key, value in history.items() if key != "messages"},
+        "query": text, "context": context, "matched": len(hits),
+        "returned_matches": len(selected), "excerpts": excerpts,
     }
 
 
@@ -503,29 +547,51 @@ def positive_int(text):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog="输出 UTF-8 JSON。退出码 0 表示成功，1 为读取失败，2 为参数错误，3 为取得部分历史。")
     commands = parser.add_subparsers(dest="command", required=True)
-    groups = commands.add_parser("groups", help="列出群聊，或按关键词搜索企微群名")
-    groups.add_argument("--query", metavar="关键词", help="使用企微搜索，可找到未列在近期会话中的群")
-    groups.add_argument("--limit", type=positive_int, metavar="N", help="最多返回多少条，默认返回面板中所有可读取的结果")
-    history = commands.add_parser("history", help="按上海日期读取指定群聊的消息原文")
-    history.add_argument("--group", required=True, metavar="群名", help="企微显示的完整群名")
-    history.add_argument("--start", type=iso_day, required=True, metavar="YYYY-MM-DD", help="开始日期，含当天")
-    history.add_argument("--end", type=iso_day, metavar="YYYY-MM-DD", help="结束日期，含当天。省略时读到最新消息")
-    history.add_argument("--output", metavar="FILE", help="将记录写入新 JSON 文件，默认写到标准输出")
-    history.add_argument("--max-pages", type=positive_int, default=80, metavar="N", help="最多向前加载多少页，默认 80")
+    for command, summary, query_help in (
+        ("groups", "浏览近期群聊或按群名搜索", "群名关键词"),
+        ("contacts", "浏览近期单聊，或按工号、邮箱、邮箱前缀或姓名搜索联系人",
+         "优先用工号或完整邮箱，也可用邮箱前缀（@ 前的账号）或姓名"),
+    ):
+        discovery = commands.add_parser(command, help=summary, description=summary)
+        discovery.add_argument("--query", metavar="关键词", help=f"{query_help}。提供时搜索企微面板，省略时浏览已加载的会话侧栏")
+        discovery.add_argument("--limit", type=positive_int, metavar="N", help="最多输出 N 项。浏览时取侧栏前 N 项，搜索时取面板匹配项的前 N 项")
+    history = commands.add_parser("history", help="按上海日期读取群聊或单聊的消息原文")
+    find = commands.add_parser("find", help="搜索消息正文和引用，返回命中及前后原文")
+    for command in (history, find):
+        target = command.add_mutually_exclusive_group(required=True)
+        target.add_argument("--group", metavar="群名", help="企微显示的完整群名")
+        target.add_argument("--contact", metavar="联系人", help="企微显示的完整联系人名称，保留括号和编号")
+        command.add_argument("--start", type=iso_day, required=True, metavar="YYYY-MM-DD", help="开始日期，含当天")
+        command.add_argument("--end", type=iso_day, metavar="YYYY-MM-DD", help="结束日期，含当天。省略时读到最新消息")
+        command.add_argument("--output", metavar="FILE", help="将结果写入新 JSON 文件，默认写到标准输出")
+        command.add_argument("--max-pages", type=positive_int, default=80, metavar="N", help="最多向前加载多少页，默认 80")
+    find.add_argument("--text", required=True, metavar="关键词", help="不区分大小写的字面匹配")
+    find.add_argument("--context", type=int, default=2, metavar="N", help="每个命中前后各保留几条，默认 2，可设为 0")
+    find.add_argument("--limit", type=positive_int, metavar="N", help="只返回最近 N 条命中及其上下文")
     args = parser.parse_args()
-    if args.command == "groups" and args.query is not None and not args.query.strip():
+    listing = args.command in ("groups", "contacts")
+    if listing and args.query is not None and not args.query.strip():
         parser.error("--query 不能为空")
+    if args.command == "find" and (not args.text.strip() or args.context < 0):
+        parser.error("--text 不能为空，--context 必须大于等于零")
     try:
         # Concurrent invocations share one UI. Serialize their navigation without a lock file.
         with open(__file__, "rb") as script:
             fcntl.flock(script, fcntl.LOCK_EX)
-            if args.command == "groups":
-                result = list_groups(args.query.strip() if args.query else None, args.limit)
+            if listing:
+                kind = "group" if args.command == "groups" else "contact"
+                result = list_chats(kind, args.query.strip() if args.query else None, args.limit)
             else:
-                result = read_history(args.group, args.start, args.end, max_pages=args.max_pages)
-        if args.command == "history" and args.output:
+                kind = "group" if args.group is not None else "contact"
+                result = read_history(getattr(args, kind), args.start, args.end, kind=kind, max_pages=args.max_pages)
+        if args.command == "find":
+            result = find_messages(result, args.text, args.context, args.limit)
+        if not listing and args.output:
             save_history(result, args.output)
-            result["message_count"] = len(result.pop("messages"))
+            if args.command == "history":
+                result["message_count"] = len(result.pop("messages"))
+            else:
+                result.pop("excerpts")
             result["output"] = str(Path(args.output).expanduser().resolve())
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 3 if result.get("complete") is False else 0

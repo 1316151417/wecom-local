@@ -1,21 +1,25 @@
 ---
 name: wecom-local
-description: 在 Mac 企业微信（企微）中列出或搜索群聊，按日期读取或导出用户参与的群聊消息原文。
+description: 在 Mac 企业微信（企微）中查找群聊或单聊，按日期读取、导出聊天原文，或按关键词检索消息及上下文。
 ---
 
-# 企微群聊
+# 企微聊天记录
 
-从本文件所在目录执行 [scripts/wecom-tool.py](scripts/wecom-tool.py)。脚本用 `uv` 启动，自行唤起已登录的企微「消息」窗口。参数见对应子命令的 `--help`，运行错误与恢复操作见标准错误。
+从本文件所在目录执行 [scripts/wecom-tool.py](scripts/wecom-tool.py)。脚本用 `uv` 启动，自行唤起已登录的企微「消息」窗口。参数见子命令的 `--help`。
 
-## 找群
+## 定位会话
 
-- 列近期群聊用 `./scripts/wecom-tool.py groups`。结果覆盖「群聊」侧栏已加载的会话，折叠聊天里的群可再按名称搜索。
-- 知道部分群名用 `./scripts/wecom-tool.py groups --query "$keyword"`。用返回的 `groups[].name` 读取记录。多个候选都符合描述时，列出完整群名让用户选。遇到同名群，请用户在企微打开目标群后再读。
+已知完整显示名可直接读取。找联系人用 `contacts --query "$keyword"`，优先用工号或完整邮箱，也可用邮箱前缀（`@` 前的账号）或姓名。找群用 `groups --query "$keyword"`。
 
-## 读原文
+浏览近期单聊用 `contacts --limit 10`，按侧栏顺序取前 10 项。搜索时也可加 `--limit 10`，从企微搜索面板的匹配项中最多返回 10 项。`matched` 是当前侧栏或面板截取前的条数。
 
-已有完整群名时，直接执行 `./scripts/wecom-tool.py history --group "$group" --start "$start"`。日期按上海时区换算成 `YYYY-MM-DD`，缺少起点时询问开始日期。用户指定结束日期时传 `--end`，起止日期都含当天。省略 `--end` 时读到最新一条。
+把选中结果的 `name` 原样传给 `--group` 或 `--contact`，保留联系人名称中的编号。多个候选符合描述时让用户选。若完整显示名也相同，请用户先在企微打开目标会话。
 
-查阅和总结直接使用标准输出 JSON 中的 `messages`。脚本在读取时核对群标题和群聊消息区。仅在用户要求导出文件时传 `--output`，指定一个尚不存在的文件。
+## 读取与检索
 
-检查返回的 `complete`。为 `true` 且消息数为零，才可报告该时段没有消息。为 `false`（退出码 3）时，按部分记录处理，并用 `coverage` 说明原因。引用消息时保留 `text` 原文。该字段为空表示该行没有可读取的正文。
+- 查某句话或某个关键词，用 `./scripts/wecom-tool.py find --contact "$name" --start "$start" --text "$keyword"`。在群里查时换用 `--group`。默认返回命中前后各两条，重叠片段合并。用户问“上次”时加 `--limit 1`。片段中 `matched_in` 标明命中正文还是引用。
+- 通读或总结用 `./scripts/wecom-tool.py history --group "$name" --start "$start"`，单聊换用 `--contact`。直接使用标准输出的 JSON。用户要求导出时，用 `--output` 指定尚不存在的文件。
+
+两种读取都按上海日期（`YYYY-MM-DD`）限定范围。缺少起点时询问开始日期。用户指定结束日期时传 `--end`，起止日期都含当天。省略结束日期则读到最新一条。
+
+`complete: false`（退出码 3）表示只读到了部分记录，用 `coverage` 说明范围。只有完整检索且 `matched` 为零，才可报告该时段可读文字中没有命中。保留消息原文，`text` 为空表示客户端未提供可读正文，`sender` 为空表示发言人未知。引用时间时保留企微显示的时分，`time` 为空的消息只标日期。
