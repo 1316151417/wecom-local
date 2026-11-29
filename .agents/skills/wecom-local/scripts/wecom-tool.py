@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 import ApplicationServices as AX
 import Quartz
 from AppKit import NSRunningApplication
+from Foundation import NSMutableString, NSURL
 
 
 BUNDLE_ID = "com.tencent.WeWorkMac"
@@ -339,14 +340,62 @@ def explicit_tag(value):
     return f"[{emoji[1]}]" if emoji else None
 
 
+def web_url(value):
+    if isinstance(value, AX.AXUIElementRef):
+        value = get(value, "URL")
+    if isinstance(value, NSURL):
+        value = value.absoluteString()
+    if isinstance(value, str) and re.fullmatch(r"https?://[^\s]+", value, re.IGNORECASE):
+        return value
+    return None
+
+
+def linked_caption(element, value):
+    # AX and Cocoa index text in UTF-16, including emoji before a link.
+    length = len(value.encode("utf-16-le")) // 2
+    if not length:
+        return value
+    full = (0, length)
+    arg = AX.AXValueCreate(AX.kAXValueCFRangeType, full)
+    status, styled = AX.AXUIElementCopyParameterizedAttributeValue(element, "AXAttributedStringForRange", arg, None)
+    if status != AX.kAXErrorSuccess or styled is None or styled.string() != value:
+        return value
+    targets = {}
+    for key in ("AXLink", "NSLink"):
+        index = 0
+        while index < length:
+            link, span = styled.attribute_atIndex_longestEffectiveRange_inRange_(key, index, None, full)
+            index = span.location + span.length
+            target = web_url(link)
+            if target and styled.attributedSubstringFromRange_(span).string() != target:
+                targets[index] = target
+    if not targets:
+        return value
+    rendered = NSMutableString.stringWithString_(value)
+    for index in sorted(targets, reverse=True):
+        rendered.insertString_atIndex_(f" ({targets[index]})", index)
+    return rendered.substringFromIndex_(0)
+
+
 def component_text(element):
     captions = []
-    if role(element) in ("AXGroup", "AXLink"):
+    kind = role(element)
+    if kind in ("AXGroup", "AXLink"):
         for child in children(element):
             if role(child) in ("AXStaticText", "AXTextArea"):
                 value = get(child, "Value")
                 if isinstance(value, str) and value.strip():
-                    captions.append(value)
+                    captions.append(linked_caption(child, value))
+            elif kind == "AXGroup" and role(child) == "AXLink":
+                captions.append(component_text(child))
+    if kind == "AXLink":
+        target = web_url(get(element, "URL"))
+        if target:
+            if not captions and (title := get(element, "Title")):
+                captions.append(str(title))
+            if target not in captions:
+                captions.append(target)
+            return "\n".join(captions).replace(OBJECT, UNSUPPORTED)
     metadata = (get(element, key) for key in ("Description", "Title", "Help", "EmbeddedImageDescription", "Value"))
     for label in chain(metadata, captions):
         if tag := explicit_tag(label):
@@ -379,7 +428,8 @@ def parse_row(row):
     components = {}
     receipt_buttons = set()
     static_labels = []
-    for index, element in enumerate(row_contents(row)):
+    elements = list(row_contents(row))
+    for index, element in enumerate(elements):
         kind = role(element)
         value = get(element, "Value")
         if kind == "AXButton" and not get(element, "Title"):
@@ -418,12 +468,17 @@ def parse_row(row):
     else:
         display = "".join(components.values())
         # Flat cards sometimes expose their type and caption as sibling labels.
-        labels = [s for _, s in static_labels if not TIME_LABEL.match(s.strip())]
-        for label in labels:
-            tag = explicit_tag(label)
-            if tag:
-                display = tag + "\n".join(s for s in labels if s != label)
-                break
+        labels = [(i, s) for i, s in static_labels if s.strip() and not TIME_LABEL.fullmatch(s.strip())]
+        # Rendered rich cards have separate multiline body and footer labels.
+        # Offscreen cells may expose only the sender and time.
+        tag = next((t for _, s in labels if (t := explicit_tag(s))), None)
+        if not tag and sender and len(labels) >= 2:
+            if all("\n" in s.strip() for _, s in (labels[0], labels[-1])):
+                tag = "[卡片]"
+        if tag:
+            components.update((i, linked_caption(elements[i], s)) for i, s in labels if explicit_tag(s) != tag)
+            caption = "\n".join(components[i] for i in sorted(components)).replace(OBJECT, UNSUPPORTED)
+            display = tag + ("\n" if tag == "[卡片]" and caption else "") + caption
     return Row(
         sender, time_label[0] if time_label else None, text, quotes,
         display_text=display if display and display != text else None,
@@ -514,12 +569,17 @@ def merge_older(older, newer):
     # A single row is enough only when both snapshots contain that row alone.
     minimum = 1 if len(left) == len(right) == 1 else 2
     for length in range(min(len(left), len(right)), minimum - 1, -1):
-        if left[-length:] == right[:length]:
-            overlap = []
-            for old, new in zip(older[-length:], newer[:length]):
-                displays = [s for s in (old.display_text, new.display_text) if s]
-                display = max(displays, key=lambda s: len(s.replace(UNSUPPORTED, "")), default=None)
-                overlap.append(replace(old if old.time_label else new, outgoing=old.outgoing or new.outgoing, display_text=display))
+        if left[-length:] != right[:length]:
+            continue
+        overlap = []
+        for old, new in zip(older[-length:], newer[:length]):
+            displays = [s for s in (old.display_text, new.display_text) if s]
+            # Two fully rendered cards from the same sender can have different bodies.
+            if len(displays) == 2 and all(s.startswith("[卡片]\n") for s in displays) and displays[0] != displays[1]:
+                break
+            display = max(displays, key=lambda s: len(s.replace(UNSUPPORTED, "")), default=None)
+            overlap.append(replace(old if old.time_label else new, outgoing=old.outgoing or new.outgoing, display_text=display))
+        else:
             return older[:-length] + overlap + newer[length:]
     return None
 
