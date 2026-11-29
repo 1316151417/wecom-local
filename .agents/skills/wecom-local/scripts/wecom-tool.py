@@ -266,7 +266,21 @@ def list_chats(kind, query, limit):
     application, app, window = connect()
     if query is not None:
         search, matches = search_chats(app, window, query, kind)
-        entries = [{"name": name} for name, _ in matches]
+        entries = []
+        for name, row in matches:
+            entry = {"name": name}
+            if kind == "contact":
+                emails = []
+                for item in row_contents(row):
+                    if role(item) != "AXStaticText":
+                        continue
+                    label = get(item, "Value") or ""
+                    match = re.fullmatch(r"(?:邮箱\s*[:：]\s*)?([^@\s/<>]+@[^@\s/<>]+\.[^@\s/<>]+)", label.strip())
+                    if match:
+                        emails.append(match[1])
+                if emails:
+                    entry["emails"] = emails
+            entries.append(entry)
         set_value(search, "Value", "")
         set_value(search, "Focused", False)
         scope = "企微搜索面板展示的" + "、".join(SEARCH_SECTIONS[kind]) + "匹配项"
@@ -902,6 +916,13 @@ def transcript(result):
     return content
 
 
+def daily_transcript(history):
+    days = {}
+    for message in history["messages"]:
+        days.setdefault(message["date"], []).append(transcript_block(message))
+    return {**{k: v for k, v in history.items() if k != "messages"}, "days": days}
+
+
 def save_history(content: str, destination: str | Path) -> None:
     """Save a new local transcript or JSON file, keeping any existing file intact."""
     path = Path(destination).expanduser()
@@ -945,7 +966,11 @@ def main():
         target.add_argument("--contact", metavar="联系人", help="企微显示的完整联系人名称，保留括号和编号")
         command.add_argument("--start", type=iso_day, required=True, metavar="YYYY-MM-DD", help="开始日期，含当天")
         command.add_argument("--end", type=iso_day, metavar="YYYY-MM-DD", help="结束日期，含当天。省略时读到最新消息")
-        command.add_argument("--format", choices=("json", "text"), default="json", help="输出格式，默认 json。text 按发送人、时间和正文分段")
+        formats = ("json", "text", "daily-text") if command is history else ("json", "text")
+        format_help = "输出格式，默认 json。text 按发送人、时间和正文分段"
+        if command is history:
+            format_help += "。daily-text 返回含日期、逐条 text 原文和读取状态的 JSON，供按天归档"
+        command.add_argument("--format", choices=formats, default="json", help=format_help)
         command.add_argument("--output", metavar="FILE", help="将指定格式的结果写入新文件，默认写到标准输出")
         command.add_argument("--max-pages", type=positive_int, default=80, metavar="N", help="最多向前加载多少页，默认 80")
     find.add_argument("--text", required=True, metavar="关键词", help="不区分大小写的字面匹配")
@@ -973,6 +998,8 @@ def main():
             result = find_messages(result, args.text, args.context, args.limit)
         if not listing and args.format == "text":
             output = transcript(result)
+        elif not listing and args.format == "daily-text":
+            output = json.dumps(daily_transcript(result), ensure_ascii=False)
         else:
             output = json.dumps(result, ensure_ascii=False, indent=2)
         if not listing and args.output:

@@ -91,6 +91,16 @@ class CardHistoryTest(unittest.TestCase):
         ])
         self.assertEqual(row.display_text, "[文件]清单.xlsx\n6K")
 
+    def test_daily_export_preserves_transcripts_and_their_full_dates(self):
+        message = {"sender": "小陈", "date": "2025-12-31", "time": "9:00", "time_inferred": False,
+                   "text": "多行正文\n\n小陈 01-01 10:00\n仍属于正文", "quoted_text": ["原话"]}
+        messages = [message, {**message, "date": "2026-01-01", "time_inferred": True, "display_text": "[卡片]\n通知"}]
+        history = {"start": "2025-12-31", "complete": True, "messages": messages}
+        days = tool["daily_transcript"](history)["days"]
+        self.assertEqual(list(days), ["2025-12-31", "2026-01-01"])
+        for msg in messages:
+            self.assertEqual(days[msg["date"]], [tool["transcript"]({**history, "messages": [msg]})])
+
 
 if __name__ == "__main__":
     unittest.main()
