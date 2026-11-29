@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -19,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 import ApplicationServices as AX
 import Quartz
-from AppKit import NSApplicationActivateIgnoringOtherApps, NSRunningApplication
+from AppKit import NSRunningApplication
 
 
 BUNDLE_ID = "com.tencent.WeWorkMac"
@@ -91,9 +92,12 @@ def wait_for(check, seconds=3):
         time.sleep(0.15)
 
 
-def main_window(app):
+def restore_main_window(app):
     for window in get(app, "Windows") or ():
         if get(window, "Title") == "企业微信":
+            if get(window, "Minimized"):
+                set_value(window, "Minimized", False)
+                continue
             return window
     return None
 
@@ -105,11 +109,16 @@ def connect():
     if len(processes) != 1:
         raise HistoryError("请启动一个已登录的 Mac 企业微信客户端。")
     application = processes[0]
-    application.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
+    # An already running WeCom can have no AX window until it receives a reopen event.
+    try:
+        subprocess.run(["/usr/bin/open", "-b", BUNDLE_ID], check=True, capture_output=True, timeout=5)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise HistoryError("macOS 未能唤起企业微信。请从程序坞打开企微「消息」窗口后重试。") from exc
     app = AX.AXUIElementCreateApplication(application.processIdentifier())
-    window = wait_for(lambda: main_window(app))
+    window = wait_for(lambda: restore_main_window(app), seconds=6)
     if window is None:
-        raise HistoryError("请打开企业微信的「消息」主窗口。")
+        count = len(get(app, "Windows") or ())
+        raise HistoryError(f"已唤起企业微信，辅助功能返回 {count} 个窗口，仍无法定位可用的主窗口。请在企微显示「消息」页面后重试。")
     AX.AXUIElementPerformAction(window, "AXRaise")
     return application, app, window
 
@@ -208,27 +217,35 @@ def search_groups(app, window, query):
     return search, matches
 
 
-def click_row(application, row):
+def row_click_position(application, row):
+    if row is None or not application.isActive():
+        return None
     position = get(row, "Position")
     size = get(row, "Size")
     if position is None or size is None:
-        raise HistoryError("企微没有提供目标行的位置。")
+        return None
     has_position, point = AX.AXValueGetValue(position, AX.kAXValueCGPointType, None)
     has_size, bounds = AX.AXValueGetValue(size, AX.kAXValueCGSizeType, None)
     if not (has_position and has_size and bounds.width > 1 and bounds.height > 1):
-        raise HistoryError("企微目标行不可点击。")
+        return None
 
     location = point.x + bounds.width / 2, point.y + bounds.height / 2
     status, hit = AX.AXUIElementCopyElementAtPosition(AX.AXUIElementCreateSystemWide(), *location, None)
-    if status != AX.kAXErrorSuccess or hit is None or not application.isActive():
-        raise HistoryError("目标行当前不可点击，请将企业微信置于前台。")
+    if status != AX.kAXErrorSuccess or hit is None:
+        return None
     if AX.AXUIElementGetPid(hit, None)[1] != application.processIdentifier():
-        raise HistoryError("目标行被其他窗口遮挡。")
+        return None
     target = hit
     while target is not None and role(target) not in ("AXRow", "AXWindow"):
         target = get(target, "Parent")
-    if target != row:
-        raise HistoryError("鼠标位置与企微目标行不一致。")
+    return location if target == row else None
+
+
+def click_row(application, locate_row):
+    # Search results can be replaced in place. Hit-test a fresh row before posting a single click.
+    location = wait_for(lambda: row_click_position(application, locate_row()))
+    if location is None:
+        raise HistoryError("未能确认目标行的点击位置。请将企微「消息」窗口完整显示在前台后重试。")
     for kind in (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
         event = Quartz.CGEventCreateMouseEvent(None, kind, location, Quartz.kCGMouseButtonLeft)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
@@ -243,21 +260,19 @@ def list_groups(query, limit):
         set_value(search, "Focused", False)
         scope = "企微搜索面板展示的「群聊」匹配项"
     else:
-        panel = conversation_panel(window)
-        nav = get(panel, "Parent")
-        group_row = None
-        for table in direct_tables(nav):
-            filters = {
-                get(item, "Value"): row
-                for row in table_rows(table)
-                for item in row_contents(row) if role(item) == "AXStaticText"
-            }
-            if "单聊" in filters and "群聊" in filters:
-                group_row = filters["群聊"]
-                break
-        if group_row is None:
+        def group_filter():
+            nav = get(conversation_panel(window), "Parent")
+            for table in direct_tables(nav):
+                filters = {
+                    get(item, "Value"): row
+                    for row in table_rows(table)
+                    for item in row_contents(row) if role(item) == "AXStaticText"
+                }
+                if "单聊" in filters and "群聊" in filters:
+                    return filters["群聊"]
             raise HistoryError("找不到侧栏「群聊」筛选。可用 groups --query 关键词 搜索群。")
-        click_row(application, group_row)
+
+        click_row(application, group_filter)
         # The client rebuilds the conversation table after the click event.
         time.sleep(0.5)
         panel = conversation_panel(window)
@@ -284,12 +299,18 @@ def open_group(application, app, window, group):
     if controls is not None:
         return controls
     search, matches = search_groups(app, window, group)
-    results = [row for name, row in matches if name == group]
-    if not results:
+    if not any(name == group for name, _ in matches):
         raise HistoryError("企微搜索中没有找到完全匹配的群聊。")
-    if len(results) > 1:
-        raise HistoryError(f"找到 {len(results)} 个同名群，请先在企微打开目标群，再调用脚本。")
-    click_row(application, results[0])
+
+    def exact_row():
+        if get(search, "Value") != group:
+            raise HistoryError("读取前企微搜索条件已改变，请重试。")
+        results = [row for name, row in (search_group_rows(app) or ()) if name == group]
+        if len(results) > 1:
+            raise HistoryError(f"找到 {len(results)} 个同名群，请先在企微打开目标群，再调用脚本。")
+        return results[0] if results else None
+
+    click_row(application, exact_row)
     controls = wait_for(
         lambda: chat_controls(window, group) if not get(search, "Value") else None
     )
