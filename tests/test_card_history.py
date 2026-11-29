@@ -109,6 +109,32 @@ class CardHistoryTest(unittest.TestCase):
 
 
 class HistoryPagingTest(unittest.TestCase):
+    def test_visible_message_side_identifies_only_the_direct_chat_peer(self):
+        rect = tool["Quartz"].CGRectMake
+        row = tool["Row"]
+        name = "同事(昵称)(123456)"
+        bounds = rect(100, 100, 600, 40)
+        source = {"before": row(None, "2026-08-25 10:00", "之前", []),
+                  "own": row(None, "2026-08-26 11:01", "提问", []),
+                  "peer": row(None, None, "答复", []),
+                  "center": row(None, None, "撤回了一条消息", []),
+                  "wide": row(None, None, "方向不明确", []),
+                  "media": row(None, None, None, [])}
+        frames = {"area": rect(100, 100, 600, 450), **dict.fromkeys(source, bounds),
+                  "body-own": rect(574, 105, 100, 25), "body-peer": rect(126, 105, 100, 25),
+                  "body-center": rect(350, 105, 100, 25), "body-wide": rect(126, 105, 548, 25)}
+        with patch.dict(tool["read_history"].__globals__, {
+            "connect": lambda: (None, None, None), "open_chat": lambda *_: None,
+            "chat_controls": lambda *_: ("area", "table", "bar"), "table_rows": lambda _: list(source),
+            "parse_row": lambda el, **_: source[el], "frame": frames.get,
+            "row_contents": lambda el: ["body-" + el], "role": lambda _: "AXTextArea",
+            "get": lambda el, _: 1.0 if el == "bar" else source[el.removeprefix("body-")].text,
+        }):
+            for kind, peer in (("contact", "同事(昵称)"), ("group", None)):
+                result = tool["read_history"](name, date(2026, 8, 26), date(2026, 8, 26), kind=kind, max_pages=1)
+                self.assertEqual([m["sender"] for m in result["messages"]], ["本人", peer, "系统", None, None])
+                self.assertTrue(result["messages"][1]["time_inferred"])
+
     def history(self, pages, source, max_pages=8, newer_pages=0):
         pages = iter(pages)
         parsed = []

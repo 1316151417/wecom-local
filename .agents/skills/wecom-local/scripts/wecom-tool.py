@@ -48,7 +48,7 @@ class Row:
     time_label: str | None
     text: str | None
     quoted_text: list[str]
-    outgoing: bool = field(default=False, compare=False)
+    side: str | None = field(default=None, compare=False)
     display_text: str | None = field(default=None, compare=False)
     checked: bool = field(default=False, compare=False)
     reaction_names: tuple[str, ...] = field(default=(), compare=False)
@@ -630,11 +630,15 @@ def frame(element):
     return None
 
 
-def right_aligned_body(row_rect, body_rect):
-    # WeCom 5.0.9 insets an outgoing text body about 26 logical points from the right.
+def bubble_side(row_rect, body_rect):
+    # WeCom insets a message body about 26 logical points from its side.
     left = Quartz.CGRectGetMinX(body_rect) - Quartz.CGRectGetMinX(row_rect)
     right = Quartz.CGRectGetMaxX(row_rect) - Quartz.CGRectGetMaxX(body_rect)
-    return 0 <= right <= 36 and left > 36 and left - right > 24
+    if 0 <= right <= 36 and left > 36 and left - right > 24:
+        return "right"
+    if 0 <= left <= 36 and right > 36 and right - left > 24:
+        return "left"
+    return None
 
 
 def read_row_details(area, bar, elements, rows, start_date, end_date, today, report=None):
@@ -692,9 +696,12 @@ def read_row_details(area, bar, elements, rows, start_date, end_date, today, rep
                 body = frame(item)
                 if body is None or not Quartz.CGRectContainsRect(bounds, body):
                     continue
-                if right_aligned_body(bounds, body):
-                    rows[index] = replace(row, outgoing=True)
+                side = bubble_side(bounds, body)
+                if side == "right":
+                    rows[index] = replace(row, side=side)
                     break
+                if side == "left" and body_text:
+                    rows[index] = replace(row, side=side)
                 if (body_text and abs(Quartz.CGRectGetMidX(bounds) - Quartz.CGRectGetMidX(body)) < 6
                         and ("撤回了一条消息" in row.text or "加入了群聊" in row.text)):
                     rows[index] = replace(row, sender="系统")
@@ -761,7 +768,7 @@ def merge_older(older, newer, today):
                 break
             display = max(displays, key=lambda s: len(s.replace(UNSUPPORTED, "")), default=None)
             base = new if new.checked or (not old.text and new.text) else old
-            overlap.append(replace(base, time_label=old.time_label or new.time_label, outgoing=old.outgoing or new.outgoing,
+            overlap.append(replace(base, time_label=old.time_label or new.time_label, side=base.side or new.side or old.side,
                                    display_text=base.display_text if base.checked else display))
         else:
             return older[:-length] + overlap + newer[length:]
@@ -887,6 +894,9 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
         previous_elements = elements
         rows = merged
 
+    peer = None
+    if kind == "contact":
+        peer = re.sub(r"\s*[（(]\d{5,}[）)]$", "", name) or name
     result = []
     message_day = clock = None
     last_anchor = None
@@ -899,8 +909,13 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
             last_anchor = message_day
         if message_day is None or message_day < start_date or (end_date and message_day > end_date):
             continue
+        sender = row.sender
+        if row.side == "right":
+            sender = "本人"
+        elif row.side == "left" and not sender:
+            sender = peer
         message = {
-            "sender": "本人" if row.outgoing else row.sender,
+            "sender": sender,
             "time_label": row.time_label,
             "text": row.text,
             "quoted_text": row.quoted_text,
