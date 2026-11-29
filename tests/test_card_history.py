@@ -109,14 +109,34 @@ class CardHistoryTest(unittest.TestCase):
 
 
 class HistoryPagingTest(unittest.TestCase):
+    def test_standalone_sticker_uses_its_layout_frame_without_a_visible_border(self):
+        rect = tool["Quartz"].CGRectMake
+        bounds = rect(492, 467, 1000, 136)
+        stamp = ("AXStaticText", "09-24 19:36", None)
+        left = ("AXImage", "", rect(507, 474, 122, 122))
+        right = ("AXImage", "", rect(1355, 474, 122, 122))
+        with patch.dict(tool["standalone_image_side"].__globals__, {
+            "row_contents": lambda items: items, "role": lambda item: item[0],
+            "get": lambda item, _: item[1], "frame": lambda item: item[2],
+        }):
+            for items, expected in [
+                ([left], "left"), ([stamp, right], "right"), ([left, right], None),
+                ([left, ("AXStaticText", "卡片标题", None)], None),
+                ([("AXImage", "", rect(507, 474, 18, 18))], None),
+                ([("AXImage", "", rect(507, 274, 122, 122))], None),
+                ([("AXImage", "", rect(900, 474, 122, 122))], None),
+            ]:
+                with self.subTest(items=items):
+                    self.assertEqual(tool["standalone_image_side"](items, bounds, stamp[1]), expected)
+
     def test_media_requires_a_sustained_border_on_just_one_side(self):
         width, height, stride = 240, 55, 1024
 
-        def side(edges, rows=range(height), inside=130):
+        def side(edges, rows=range(height), inside=130, offsets=range(16, 35)):
             data = bytearray([40]) * (stride * height)
             for edge in edges:
                 for y in rows:
-                    for offset in range(16, 35):
+                    for offset in offsets:
                         x = offset if edge == "left" else width - 1 - offset
                         i = stride * y + 4 * x
                         data[i:i + 3] = bytes([inside]) * 3
@@ -128,6 +148,80 @@ class HistoryPagingTest(unittest.TestCase):
         self.assertIsNone(side([]))
         self.assertIsNone(side(["right"], range(12)))
         self.assertIsNone(side(["left"], inside=42))
+        for edge in ("left", "right"):
+            self.assertEqual(side([edge], inside=60, offsets=[16]), edge)
+            self.assertIsNone(side([edge], inside=60, offsets=[15]))
+            self.assertIsNone(side([edge], range(32), inside=60, offsets=[16]))
+        self.assertIsNone(side(["left", "right"], inside=60, offsets=[16]))
+
+    def test_short_image_opposite_faint_watermark_strokes(self):
+        width, height = 320, 25
+        pixels = bytearray([32]) * (width * height * 4)
+        for y in range(height):
+            for x in range(16, 48):
+                pixels[(y * width + x) * 4] = 210
+        def mark(y, value):
+            for offset in range(16, 20):
+                pixels[(y * width + width - 1 - offset) * 4] = value
+        def side():
+            return tool["media_edge_side"](pixels, width, height, width * 4)
+        for y in (7, 9, 16):
+            mark(y, 48)
+        self.assertEqual(side(), "left")
+        mark(9, 180)
+        self.assertIsNone(side())
+        for y in range(height):
+            mark(y, 48)
+        self.assertIsNone(side())
+
+    def test_short_call_bubble_can_be_sampled_but_clipped_rows_are_skipped(self):
+        quartz = tool["Quartz"]
+        viewport = quartz.CGRectMake(100, 100, 600, 450)
+        with patch.object(quartz, "CGWindowListCreateImage", return_value=None) as capture:
+            tool["rendered_media_side"](17, quartz.CGRectMake(100, 180, 600, 48), viewport)
+            sample = capture.call_args.args[0]
+            self.assertEqual(sample.size.height, 23)
+            capture.reset_mock()
+            tool["rendered_media_side"](17, quartz.CGRectMake(100, 85, 600, 32), viewport)
+            capture.assert_not_called()
+
+    def test_timestamp_above_short_image_is_excluded_only_when_its_frame_is_in_the_row(self):
+        quartz = tool["Quartz"]
+        rect = quartz.CGRectMake
+        row = rect(492, 200, 1000, 84)
+        stamp = "09-03 17:59"
+        frames = {"stamp": rect(950, 207, 85, 18)}
+        with patch.dict(tool["below_timestamp"].__globals__, {
+            "row_contents": lambda _: ["stamp"], "role": lambda _: "AXStaticText",
+            "get": lambda *_: stamp, "frame": frames.get,
+        }):
+            self.assertEqual(tool["below_timestamp"]("row", row, stamp), rect(492, 225, 1000, 59))
+            self.assertEqual(tool["below_timestamp"]("row", row, None), row)
+            frames["stamp"] = rect(950, 107, 85, 18)
+            self.assertEqual(tool["below_timestamp"]("row", row, stamp), row)
+
+    def test_short_image_at_the_viewport_bottom_is_revealed_before_sampling(self):
+        rect = tool["Quartz"].CGRectMake
+        frames = {"area": rect(0, 100, 1000, 530), "image-row": rect(0, 570, 1000, 52)}
+        row = tool["Row"](None, "2026-09-03 17:59", None, [])
+        rows = [row]
+        moves = []
+
+        def scroll(element, attr, value):
+            moves.append((element, attr))
+            if attr == "MakeScreenRectVisible":
+                frames["image-row"] = rect(0, 110, 1000, 52)
+            return True
+
+        with patch.dict(tool["read_row_details"].__globals__, {
+            "frame": frames.get, "get": lambda *_: 0.5, "row_contents": lambda _: [],
+            "set_value": scroll, "parse_row": lambda *_, **kw: row,
+            "rendered_media_side": lambda _, bounds, viewport: "left" if bounds.origin.y == 110 else None,
+        }), patch.object(tool["time"], "sleep"):
+            day = date(2026, 9, 3)
+            tool["read_row_details"]("area", "bar", ["image-row"], rows, day, day, day, window_id=17)
+        self.assertEqual(rows[0].side, "left")
+        self.assertEqual(moves, [("area", "MakeScreenRectVisible"), ("bar", "Value")])
 
     def test_visible_message_side_identifies_only_the_direct_chat_peer(self):
         rect = tool["Quartz"].CGRectMake
@@ -139,8 +233,11 @@ class HistoryPagingTest(unittest.TestCase):
                   "peer": row(None, None, "答复", []),
                   "center": row(None, None, "撤回了一条消息", []),
                   "wide": row(None, None, "方向不明确", []),
+                  "card": row(None, None, "链接", [], display_text="链接\n[链接卡片]说明"),
                   "media": row(None, None, None, [])}
         frames = {"area": rect(100, 100, 600, 450), **dict.fromkeys(source, bounds),
+                  "card": rect(100, 150, 600, 150), "body-card": rect(530, 161, 100, 25),
+                  "media": rect(100, 300, 600, 200),
                   "body-own": rect(574, 105, 100, 25), "body-peer": rect(126, 105, 100, 25),
                   "body-center": rect(350, 105, 100, 25), "body-wide": rect(126, 105, 548, 25)}
         with patch.dict(tool["read_history"].__globals__, {
@@ -153,15 +250,39 @@ class HistoryPagingTest(unittest.TestCase):
         }):
             for kind, peer in (("contact", "同事(昵称)"), ("group", None)):
                 result = tool["read_history"](name, date(2026, 8, 26), date(2026, 8, 26), kind=kind, max_pages=1)
-                self.assertEqual([m["sender"] for m in result["messages"]], ["本人", peer, "系统", None, None])
+                self.assertEqual([m["sender"] for m in result["messages"]], ["本人", peer, "系统", None, None, None])
                 self.assertTrue(result["messages"][1]["time_inferred"])
             with patch.dict(tool["read_history"].__globals__, {
-                "chat_window_id": lambda *_: 17, "rendered_media_side": lambda *_: "right",
+                "chat_window_id": lambda *_: 17,
+                "rendered_media_side": lambda win, row_rect, viewport: "right" if row_rect != bounds else None,
             }):
-                for kind, expected in (("contact", "本人"), ("group", None)):
+                for kind in ("contact", "group"):
                     result = tool["read_history"](name, date(2026, 8, 26), date(2026, 8, 26), kind=kind, max_pages=1)
-                    self.assertEqual(result["messages"][-1]["sender"], expected)
-                    self.assertIsNone(result["messages"][-2]["sender"])
+                    self.assertEqual([m["sender"] for m in result["messages"][-3:]], [None, "本人", "本人"])
+                with patch.dict(tool["read_history"].__globals__, {"rendered_media_side": lambda *_: "left"}):
+                    result = tool["read_history"](name, date(2026, 8, 26), date(2026, 8, 26), kind="group", max_pages=1)
+                    self.assertIsNone(result["messages"][-1]["sender"])
+
+    def test_group_notices_require_centered_text_without_a_named_sender(self):
+        rect = tool["Quartz"].CGRectMake
+        notices = ["以上为附带的28条聊天记录", "小王修改群名为“研发讨论”", "语音通话已退出，通话时长14:59",
+                   "小王的快速会议 已结束", "语音通话已结束 查看总结"]
+        bodies = notices + [notices[0], notices[1], "这是一条普通消息"]
+        elements = list(range(len(bodies)))
+        day = date(2026, 9, 2)
+        rows = [tool["Row"]("小王" if i == 6 else None, "2026-09-02 10:00", text, [])
+                for i, text in enumerate(bodies)]
+        bounds = rect(0, 100, 800, 60)
+        frames = {"area": rect(0, 100, 800, 500), **dict.fromkeys(elements, bounds)}
+        frames.update({("body", i): rect(574 if i == 5 else 300, 108, 200, 22) for i in elements})
+        with patch.dict(tool["read_row_details"].__globals__, {
+            "frame": frames.get, "get": lambda el, attr: 1 if el == "bar" else bodies[el[1]],
+            "parse_row": lambda el, **_: rows[el], "role": lambda _: "AXTextArea",
+            "row_contents": lambda el: [("body", el)],
+        }):
+            tool["read_row_details"]("area", "bar", elements, rows, day, day, day)
+        self.assertEqual([row.sender for row in rows], ["系统"] * 5 + [None, "小王", None])
+        self.assertEqual(rows[5].side, "right")
 
     def history(self, pages, source, max_pages=8, newer_pages=0):
         pages = iter(pages)
@@ -184,6 +305,7 @@ class HistoryPagingTest(unittest.TestCase):
 
         with patch.dict(tool["read_history"].__globals__, {
             "connect": lambda: (None, None, None), "open_chat": lambda *_: None,
+            "chat_window_id": lambda *_: None,
             "chat_controls": lambda *_: ("area", "table", "bar"),
             "get": lambda _, attr: True if attr == "Enabled" else (0.8 if newer_pages else 1.0),
             "table_rows": lambda _: [newer_pages] if newer_pages else next(pages), "set_value": scroll,

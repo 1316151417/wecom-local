@@ -26,6 +26,8 @@ from Foundation import NSMutableString, NSURL
 
 
 BUNDLE_ID = "com.tencent.WeWorkMac"
+FLOATING_BUTTON_HEIGHT = 54
+MIN_BUBBLE_SAMPLE_HEIGHT = 20
 UNSUPPORTED = "[不支持展示的内容]"
 OBJECT = "\ufffc"
 COMPONENT_NAMES = {"图片", "自定义表情", "卡片", "链接卡片", "文件卡片", "小程序卡片", "小程序", "名片", "文件", "视频", "语音", "位置"}
@@ -35,6 +37,11 @@ TIME_LABEL = re.compile(
     r"^(?:(星期[一二三四五六日天]|今天|昨天|前天)\s+"
     r"|(?:(\d{4})[年/-])?(\d{1,2})[月/-](\d{1,2})日?\s+)?"
     r"(\d{1,2}:\d{2})(?=\s|$)"
+)
+GROUP_NOTICE = re.compile(
+    r"以上为附带的\d+条聊天记录|.+修改群名为“.+”|"
+    r"(?:语音|视频)通话已退出[，,]\s*通话时长(?:\d+:)?\d+:\d{2}|"
+    r"(?:语音|视频)通话已结束(?:\s+查看总结)?|.+的快速会议\s+已结束"
 )
 
 
@@ -641,6 +648,31 @@ def bubble_side(row_rect, body_rect):
     return None
 
 
+def standalone_image_side(element, bounds, time_label):
+    # Transparent stickers can expose a layout frame but have no visible border.
+    # Ignore a timestamp, but do not use an icon inside a card as the message frame.
+    items = [item for item in row_contents(element)
+             if not (time_label and role(item) == "AXStaticText" and get(item, "Value") == time_label)]
+    if len(items) != 1 or role(items[0]) != "AXImage":
+        return None
+    image = frame(items[0])
+    if image is None or min(image.size.width, image.size.height) < 48 or not Quartz.CGRectContainsRect(bounds, image):
+        return None
+    return bubble_side(bounds, image)
+
+
+def below_timestamp(element, bounds, time_label):
+    if time_label:
+        for item in row_contents(element):
+            if role(item) not in ("AXStaticText", "AXText") or get(item, "Value") != time_label:
+                continue
+            label = frame(item)
+            if label is not None and Quartz.CGRectContainsRect(bounds, label):
+                top = Quartz.CGRectGetMaxY(label)
+                return Quartz.CGRectMake(bounds.origin.x, top, bounds.size.width, Quartz.CGRectGetMaxY(bounds) - top)
+    return bounds
+
+
 def chat_window_id(application, window):
     if not hasattr(Quartz, "CGWindowListCreateImage") or not Quartz.CGPreflightScreenCaptureAccess():
         return None
@@ -664,19 +696,39 @@ def media_edge_side(pixels, width, height, stride):
 
     def votes(edge, step):
         outside = edge + step * 13
-        total = 0
+        filled = outline = strong = 0
         for i in range(11):
             y = i * (height - 1) // 10
-            if (contrast(y, outside, edge + step * 15) <= 4
-                    and max(contrast(y, outside, edge + step * x) for x in (16, 17)) >= 9
-                    and contrast(y, outside, edge + step * 19) >= 5):
-                total += 1
-        return total
+            if contrast(y, outside, edge + step * 15) > 4:
+                continue
+            rim, inner = edge + step * 16, edge + step * 17
+            border = max(contrast(y, outside, rim), contrast(y, outside, inner))
+            if border < 9:
+                continue
+            inside = contrast(y, outside, edge + step * 19)
+            if inside >= 5:
+                filled += 1
+                if min(border, inside) >= 32:
+                    strong += 1
+            # Dark screenshots can match the chat background on both sides of
+            # a one-pixel outline. Require that exact outline on more scanlines.
+            elif (contrast(y, outside, rim) >= 12 and contrast(y, rim, inner) >= 12
+                    and contrast(y, inner, edge + step * 19) <= 4):
+                outline += 1
+        return filled, filled + outline, strong
+
+    def supported(edge, other):
+        filled, total, strong = edge
+        _, other_total, other_strong = other
+        # The watermark can cross several scanlines of a short image. Allow
+        # sparse, weak marks opposite a consistently high-contrast image border.
+        return (((filled >= 8 or total >= 10) and other_total <= 1)
+                or (strong >= 9 and other_total <= 4 and other_strong == 0))
 
     left, right = votes(0, 1), votes(width - 1, -1)
-    if left >= 8 and right <= 1:
+    if supported(left, right):
         return "left"
-    if right >= 8 and left <= 1:
+    if supported(right, left):
         return "right"
     return None
 
@@ -684,9 +736,10 @@ def media_edge_side(pixels, width, height, stride):
 def rendered_media_side(window_id, bounds, viewport):
     # Exclude timestamps, adjacent rows and WeCom's floating bottom button.
     top = int(max(bounds.origin.y + bounds.size.height * 0.25, viewport.origin.y + 2)) + 1
-    bottom = int(min(bounds.origin.y + bounds.size.height * 0.75, Quartz.CGRectGetMaxY(viewport) - 54))
+    bottom = int(min(bounds.origin.y + bounds.size.height * 0.75,
+                     Quartz.CGRectGetMaxY(viewport) - FLOATING_BUTTON_HEIGHT))
     width, height = int(bounds.size.width), bottom - top
-    if (height < 32 or width < 160 or bounds.origin.x < viewport.origin.x
+    if (height < MIN_BUBBLE_SAMPLE_HEIGHT or width < 160 or bounds.origin.x < viewport.origin.x
             or Quartz.CGRectGetMaxX(bounds) > Quartz.CGRectGetMaxX(viewport)):
         return None
     rect = Quartz.CGRectMake(bounds.origin.x, top, width, height)
@@ -706,6 +759,9 @@ def read_row_details(area, bar, elements, rows, start_date, end_date, today, rep
     position = get(bar, "Value")
     if viewport is None:
         return
+    # A short image may be wholly visible below the area safe for sampling.
+    # Scroll it clear of the floating button before inspecting the bubble.
+    safe_midpoint = Quartz.CGRectGetMaxY(viewport) - FLOATING_BUTTON_HEIGHT - MIN_BUBBLE_SAMPLE_HEIGHT / 2
     moved = False
     message_day = None
     try:
@@ -725,7 +781,8 @@ def read_row_details(area, bar, elements, rows, start_date, end_date, today, rep
             # Offscreen AX cells can report zero-width or recycled text frames.
             top = Quartz.CGRectMake(bounds.origin.x, bounds.origin.y, bounds.size.width,
                                     min(bounds.size.height, viewport.size.height - 2))
-            if not Quartz.CGRectContainsRect(viewport, top):
+            if (not Quartz.CGRectContainsRect(viewport, top)
+                    or (window_id and not row.sender and Quartz.CGRectGetMidY(bounds) >= safe_midpoint)):
                 if position is None:
                     continue
                 # Reveal a viewport of adjacent rows together.
@@ -748,6 +805,11 @@ def read_row_details(area, bar, elements, rows, start_date, end_date, today, rep
                 message_day = anchor[0]
             if row.sender:
                 continue
+            if not row.text:
+                side = standalone_image_side(element, bounds, visible.time_label)
+                if side and frame(element) == bounds:
+                    rows[index] = replace(row, side=side)
+                    continue
             for item in row_contents(element) if row.text else ():
                 body_text = role(item) == "AXTextArea" and get(item, "Value") == row.text
                 quote_box = row.quoted_text and role(item) == "AXButton" and get(item, "Title") == "按钮"
@@ -763,12 +825,17 @@ def read_row_details(area, bar, elements, rows, start_date, end_date, today, rep
                 if side == "left" and body_text:
                     rows[index] = replace(row, side=side)
                 if (body_text and abs(Quartz.CGRectGetMidX(bounds) - Quartz.CGRectGetMidX(body)) < 6
-                        and ("撤回了一条消息" in row.text or "加入了群聊" in row.text)):
+                        and ("撤回了一条消息" in row.text or "加入了群聊" in row.text
+                             or GROUP_NOTICE.fullmatch(row.text.strip()))):
                     rows[index] = replace(row, sender="系统")
                     break
-            if (window_id and not rows[index].side and not rows[index].sender
-                    and (not row.text or UNSUPPORTED in (row.display_text or ""))):
-                side = rendered_media_side(window_id, bounds, viewport)
+            # A URL or an event title can be inset well inside its card. Use
+            # the rendered bubble whenever AX geometry leaves the side ambiguous.
+            if window_id and not rows[index].side and not rows[index].sender:
+                # WeCom can add or remove a timestamp as pages are loaded. On a
+                # short image the label can occupy half of the original sampling band.
+                body_bounds = below_timestamp(element, bounds, visible.time_label)
+                side = rendered_media_side(window_id, body_bounds, viewport)
                 if side and frame(element) == bounds:
                     rows[index] = replace(row, side=side)
     finally:
@@ -866,7 +933,7 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
         raise ValueError("开始日期晚于结束日期（未传结束日期时为今天）。")
     application, app, window = connect()
     open_chat(application, app, window, name, kind)
-    window_id = chat_window_id(application, window) if kind == "contact" else None
+    window_id = chat_window_id(application, window)
 
     next_report = 0
 
