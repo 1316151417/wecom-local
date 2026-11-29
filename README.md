@@ -28,3 +28,5 @@ cd .agents/skills/wecom-local
 ./scripts/wecom-tool.py contacts --limit 10
 ./scripts/wecom-tool.py find --group '项目群' --start 2026-11-23 --text '回滚' --limit 1
 ```
+
+`history` 和 `find` 默认返回 JSON。加 `--format text` 可按“发送人、时间、换行正文”的格式显示聊天记录，加 `--output 聊天记录.txt` 可保存为新文件。

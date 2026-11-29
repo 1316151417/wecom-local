@@ -18,8 +18,10 @@ description: 在 Mac 企业微信（企微）中查找群聊或单聊，按日�
 ## 读取与检索
 
 - 查某句话或某个关键词，用 `./scripts/wecom-tool.py find --contact "$name" --start "$start" --text "$keyword"`。在群里查时换用 `--group`。默认返回命中前后各两条，重叠片段合并。用户问“上次”时加 `--limit 1`。片段中 `matched_in` 标明命中正文还是引用。
-- 通读或总结用 `./scripts/wecom-tool.py history --group "$name" --start "$start"`，单聊换用 `--contact`。直接使用标准输出的 JSON。用户要求导出时，用 `--output` 指定尚不存在的文件。
+- 通读或总结用 `./scripts/wecom-tool.py history --group "$name" --start "$start"`，单聊换用 `--contact`。默认直接使用标准输出的 JSON。用户要可复制的聊天实录时，给 `history` 或 `find` 加 `--format text`。需要保存时，用 `--output` 指定新文件，文件内容采用所选格式。
 
 两种读取都按上海日期（`YYYY-MM-DD`）限定范围。缺少起点时询问开始日期。用户指定结束日期时传 `--end`，起止日期都含当天。省略结束日期则读到最新一条。
 
-`complete: false`（退出码 3）表示只读到了部分记录，用 `coverage` 说明范围。只有完整检索且 `matched` 为零，才可报告该时段可读文字中没有命中。保留消息原文，`text` 为空表示客户端未提供可读正文，`sender` 为空表示发言人未知。引用时间时保留企微显示的时分，`time` 为空的消息只标日期。
+`complete: false`（退出码 3）表示只读到了部分记录，用 `coverage` 说明范围。只有完整检索且 `matched` 为零，才可报告该时段可读文字中没有命中。`display_text` 存在时包含组件的展示文字。客户端提供明确标签时保留标签和可读标题，无法识别的组件显示为 `[不支持展示的内容]`。整条没有可读正文时，`text_note` 也使用这一提示。
+
+`sender` 为“本人”表示识别到了自己的右侧消息气泡，为空表示发言人未知。`time_inferred: true` 表示 `time` 沿用了前面最近的时间标签，引用时注明“推断”。`time_label` 保留该条消息自己的原始标签。

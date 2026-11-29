@@ -13,7 +13,8 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field, replace
+from itertools import chain
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -24,6 +25,9 @@ from AppKit import NSRunningApplication
 
 
 BUNDLE_ID = "com.tencent.WeWorkMac"
+UNSUPPORTED = "[不支持展示的内容]"
+OBJECT = "\ufffc"
+COMPONENT_NAMES = {"图片", "自定义表情", "卡片", "链接卡片", "文件卡片", "小程序卡片", "小程序", "名片", "文件", "视频", "语音", "位置"}
 SEARCH_SECTIONS = {"group": ("群聊",), "contact": ("联系人", "外部联系人")}
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 TIME_LABEL = re.compile(
@@ -43,6 +47,8 @@ class Row:
     time_label: str | None
     text: str | None
     quoted_text: list[str]
+    outgoing: bool = field(default=False, compare=False)
+    display_text: str | None = field(default=None, compare=False)
 
     def identity(self):
         return self.sender, self.text, tuple(self.quoted_text)
@@ -321,12 +327,63 @@ def open_chat(application, app, window, name, kind):
     return controls
 
 
+def explicit_tag(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if re.fullmatch(r"\[[^\[\]\r\n]{1,32}\]", value):
+        return value
+    if value in COMPONENT_NAMES:
+        return f"[{value}]"
+    emoji = re.fullmatch(r"表情[：:]\s*([^\[\]\r\n]{1,20})", value)
+    return f"[{emoji[1]}]" if emoji else None
+
+
+def component_text(element):
+    captions = []
+    if role(element) in ("AXGroup", "AXLink"):
+        for child in children(element):
+            if role(child) in ("AXStaticText", "AXTextArea"):
+                value = get(child, "Value")
+                if isinstance(value, str) and value.strip():
+                    captions.append(value)
+    metadata = (get(element, key) for key in ("Description", "Title", "Help", "EmbeddedImageDescription", "Value"))
+    for label in chain(metadata, captions):
+        if tag := explicit_tag(label):
+            return tag + "\n".join(s.replace(OBJECT, UNSUPPORTED) for s in captions if explicit_tag(s) != tag)
+    return UNSUPPORTED + "\n".join(s.replace(OBJECT, UNSUPPORTED) for s in captions)
+
+
+def inline_text(element, value):
+    if OBJECT not in value:
+        return value
+    attachments = [child for child in children(element) if get(child, "Subrole") == "AXTextAttachment"]
+    if len(attachments) != value.count(OBJECT):
+        return value.replace(OBJECT, UNSUPPORTED)
+    labels = iter(component_text(child) for child in attachments)
+    return re.sub(OBJECT, lambda _: next(labels), value)
+
+
+def text_size(element):
+    first = AX.AXValueCreate(AX.kAXValueCFRangeType, (0, 1))
+    status, style = AX.AXUIElementCopyParameterizedAttributeValue(element, "AXAttributedStringForRange", first, None)
+    if status == AX.kAXErrorSuccess and style is not None and style.length():
+        attrs, _ = style.attributesAtIndex_effectiveRange_(0, None)
+        return (attrs.get("AXFont") or {}).get("AXFontSize", 0)
+    return 0
+
+
 def parse_row(row):
     sender = time_label = None
     bodies = []
-    for element in row_contents(row):
+    components = {}
+    receipt_buttons = set()
+    static_labels = []
+    for index, element in enumerate(row_contents(row)):
         kind = role(element)
         value = get(element, "Value")
+        if kind == "AXButton" and not get(element, "Title"):
+            receipt_buttons.add(index)
         if kind == "AXButton" and sender is None and not bodies:
             title = get(element, "Title")
             if title and title != "按钮":
@@ -334,10 +391,96 @@ def parse_row(row):
         if not bodies and kind in ("AXStaticText", "AXText") and isinstance(value, str):
             time_label = time_label or TIME_LABEL.match(value.strip())
         if kind == "AXTextArea" and isinstance(value, str) and value:
-            bodies.append(value)
+            bodies.append((index, element, value))
+        elif kind in ("AXImage", "AXGroup", "AXLink"):
+            components[index] = component_text(element)
+        elif kind == "AXStaticText" and isinstance(value, str) and value:
+            static_labels.append((index, value))
 
-    # The client's quote layout places the quoted body before the new message.
-    return Row(sender, time_label[0] if time_label else None, bodies[-1] if bodies else None, bodies[:-1])
+    # A smaller label beside the untitled read-receipt button can follow the actual body.
+    has_quote_author = any(v.rstrip().endswith((":", "：")) for _, v in static_labels)
+    if len(bodies) > 1 and not has_quote_author and any(i + 1 in receipt_buttons for i, _, _ in bodies):
+        sizes = {i: text_size(e) for i, e, _ in bodies}
+        largest = max(sizes.values())
+        bodies = [b for b in bodies if not (b[0] + 1 in receipt_buttons and 0 < sizes[b[0]] < largest)]
+    text = None
+    quotes = [v for _, _, v in bodies[:-1]]
+    if bodies:
+        index, element, text = bodies[-1]
+        display = inline_text(element, text)
+        if len(bodies) == 1 and not has_quote_author:
+            for i, label in static_labels:
+                if tag := explicit_tag(label):
+                    components[i] = tag
+        if len(bodies) == 1 and not has_quote_author and components:
+            components[index] = display
+            display = "".join(components[i] for i in sorted(components))
+    else:
+        display = "".join(components.values())
+        # Flat cards sometimes expose their type and caption as sibling labels.
+        labels = [s for _, s in static_labels if not TIME_LABEL.match(s.strip())]
+        for label in labels:
+            tag = explicit_tag(label)
+            if tag:
+                display = tag + "\n".join(s for s in labels if s != label)
+                break
+    return Row(
+        sender, time_label[0] if time_label else None, text, quotes,
+        display_text=display if display and display != text else None,
+    )
+
+
+def frame(element):
+    value = get(element, "Frame")
+    if value is not None:
+        ok, rect = AX.AXValueGetValue(value, AX.kAXValueCGRectType, None)
+        if ok and rect.size.width > 0 and rect.size.height > 0:
+            return rect
+    return None
+
+
+def right_aligned_body(row_rect, body_rect):
+    # WeCom 5.0.9 insets an outgoing text body about 26 logical points from the right.
+    left = Quartz.CGRectGetMinX(body_rect) - Quartz.CGRectGetMinX(row_rect)
+    right = Quartz.CGRectGetMaxX(row_rect) - Quartz.CGRectGetMaxX(body_rect)
+    return 0 <= right <= 36 and left > 36 and left - right > 24
+
+
+def mark_outgoing_rows(area, bar, elements, rows):
+    viewport = frame(area)
+    position = get(bar, "Value")
+    if viewport is None:
+        return
+    moved = False
+    try:
+        for index, (element, row) in enumerate(zip(elements, rows)):
+            if row.sender is not None or not row.text:
+                continue
+            bounds = frame(element)
+            if bounds is None:
+                continue
+            # Offscreen AX cells can report zero-width or recycled text frames.
+            if not Quartz.CGRectIntersectsRect(bounds, viewport):
+                if position is None:
+                    continue
+                # Reveal a viewport of adjacent rows together.
+                bounds.size.height = max(bounds.size.height, viewport.size.height - 2)
+                target = AX.AXValueCreate(AX.kAXValueCGRectType, bounds)
+                if not set_value(area, "MakeScreenRectVisible", target):
+                    continue
+                moved = True
+                bounds = frame(element)
+            if bounds is None or not Quartz.CGRectIntersectsRect(bounds, viewport):
+                continue
+            bodies = [item for item in row_contents(element) if role(item) == "AXTextArea" and get(item, "Value") == row.text]
+            if not bodies:
+                continue
+            body = frame(bodies[-1])
+            if body is not None and Quartz.CGRectContainsRect(bounds, body) and right_aligned_body(bounds, body):
+                rows[index] = replace(row, outgoing=True)
+    finally:
+        if moved:
+            set_value(bar, "Value", position)
 
 
 def day_for_label(label, today):
@@ -368,16 +511,16 @@ def merge_older(older, newer):
     right = [item.identity() for item in newer]
     if not left:
         return None
-    for length in range(min(len(left), len(right)), 1, -1):
+    # A single row is enough only when both snapshots contain that row alone.
+    minimum = 1 if len(left) == len(right) == 1 else 2
+    for length in range(min(len(left), len(right)), minimum - 1, -1):
         if left[-length:] == right[:length]:
-            overlap = [
-                old if old.time_label else new
-                for old, new in zip(older[-length:], newer[:length])
-            ]
+            overlap = []
+            for old, new in zip(older[-length:], newer[:length]):
+                displays = [s for s in (old.display_text, new.display_text) if s]
+                display = max(displays, key=lambda s: len(s.replace(UNSUPPORTED, "")), default=None)
+                overlap.append(replace(old if old.time_label else new, outgoing=old.outgoing or new.outgoing, display_text=display))
             return older[:-length] + overlap + newer[length:]
-    # A cumulative table may finish at the same latest message as the last read.
-    if left == right:
-        return older
     return None
 
 
@@ -404,12 +547,17 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
     else:
         raise HistoryError("达到翻页上限，无法确认会话已滚到最新消息。")
 
-    def snapshot():
+    def snapshot(previous=None):
         controls = chat_controls(window, name, kind)
         if controls is None:
             raise HistoryError("会话窗口在读取过程中改变。")
         area, table, scrollbar = controls
-        return area, scrollbar, [parse_row(row) for row in table_rows(table)]
+        elements = table_rows(table)
+        rows = [parse_row(element) for element in elements]
+        if rows == previous:
+            return None
+        mark_outgoing_rows(area, scrollbar, elements, rows)
+        return area, scrollbar, rows
 
     area, scrollbar, rows = snapshot()
     previous_snapshot = rows
@@ -432,11 +580,7 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
                 break
         time.sleep(0.35)
 
-        def changed_snapshot():
-            observed = snapshot()
-            return observed if observed[2] != previous_snapshot else None
-
-        updated = wait_for(changed_snapshot, seconds=2)
+        updated = wait_for(lambda: snapshot(previous_snapshot), seconds=2)
         if updated is None:
             status = "未加载更早消息，起点未确认"
             break
@@ -452,7 +596,7 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
         rows = merged
 
     result = []
-    message_day = None
+    message_day = clock = None
     last_anchor = None
     for row in rows:
         resolved = day_for_label(row.time_label, today)
@@ -463,14 +607,22 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
             last_anchor = message_day
         if message_day is None or message_day < start_date or (end_date and message_day > end_date):
             continue
-        result.append(
-            {
-                **asdict(row),
-                "date": message_day.isoformat(),
-                "time": clock if resolved else None,
-                "date_inferred": resolved is None,
-            }
-        )
+        message = {
+            "sender": "本人" if row.outgoing else row.sender,
+            "time_label": row.time_label,
+            "text": row.text,
+            "quoted_text": row.quoted_text,
+            "date": message_day.isoformat(),
+            "time": clock,
+            "time_inferred": resolved is None,
+            "date_inferred": resolved is None,
+        }
+        # AX text may contain only the object replacement character for embedded content.
+        if row.display_text:
+            message["display_text"] = row.display_text
+        if not (row.text or "").replace(OBJECT, "").strip() and not (row.display_text or "").replace(UNSUPPORTED, "").strip():
+            message["text_note"] = UNSUPPORTED
+        result.append(message)
     return {
         kind: name, "start": start_date.isoformat(), "end": end_date.isoformat() if end_date else None,
         "complete": status == "已越过起点", "coverage": status, "messages": result,
@@ -483,7 +635,8 @@ def find_messages(history, text, context, limit):
     hits = {}
     for index, message in enumerate(messages):
         fields = []
-        if needle in (message["text"] or "").casefold():
+        displayed = (message.get("display_text") or "").casefold().split(UNSUPPORTED)
+        if needle in (message["text"] or "").casefold() or any(needle in part for part in displayed):
             fields.append("text")
         if any(needle in quote.casefold() for quote in message["quoted_text"]):
             fields.append("quoted_text")
@@ -519,13 +672,40 @@ def find_messages(history, text, context, limit):
     }
 
 
-def save_history(result: dict, destination: str | Path) -> None:
-    """Save a new local JSON file, keeping any existing file intact."""
+def transcript_block(message):
+    date_label = date.fromisoformat(message["date"]).strftime("%m-%d")
+    header = f"{message['sender'] or '未知发送人'} {date_label}"
+    if message["time"]:
+        header += " " + message["time"].zfill(5)
+        if message["time_inferred"]:
+            header += "（推断）"
+    body = (message.get("display_text") or message["text"] or "").replace(OBJECT, UNSUPPORTED)
+    lines = [header, body if body.strip() else UNSUPPORTED]
+    for quote in message["quoted_text"]:
+        lines.extend("> " + line for line in quote.replace(OBJECT, UNSUPPORTED).split("\n"))
+    return "\n".join(lines)
+
+
+def transcript(result):
+    if "messages" in result:
+        sections = [result["messages"]]
+        empty = "没有读到消息。"
+    else:
+        sections = [excerpt["messages"] for excerpt in result["excerpts"]]
+        empty = "已读取的消息中没有匹配项。"
+    blocks = ["\n\n".join(map(transcript_block, section)) for section in sections if section]
+    content = "\n\n###########\n\n".join(blocks) or empty
+    if not result["complete"]:
+        content = f"[部分记录] {result['coverage']}\n\n{content}"
+    return content
+
+
+def save_history(content: str, destination: str | Path) -> None:
+    """Save a new local transcript or JSON file, keeping any existing file intact."""
     path = Path(destination).expanduser()
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-        json.dump(result, file, ensure_ascii=False, indent=2)
-        file.write("\n")
+        print(content, file=file)
 
 
 def iso_day(text):
@@ -545,7 +725,7 @@ def positive_int(text):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, epilog="输出 UTF-8 JSON。退出码 0 表示成功，1 为读取失败，2 为参数错误，3 为取得部分历史。")
+    parser = argparse.ArgumentParser(description=__doc__, epilog="默认输出 UTF-8 JSON。退出码 0 表示成功，1 为读取失败，2 为参数错误，3 为取得部分历史。")
     commands = parser.add_subparsers(dest="command", required=True)
     for command, summary, query_help in (
         ("groups", "浏览近期群聊或按群名搜索", "群名关键词"),
@@ -563,7 +743,8 @@ def main():
         target.add_argument("--contact", metavar="联系人", help="企微显示的完整联系人名称，保留括号和编号")
         command.add_argument("--start", type=iso_day, required=True, metavar="YYYY-MM-DD", help="开始日期，含当天")
         command.add_argument("--end", type=iso_day, metavar="YYYY-MM-DD", help="结束日期，含当天。省略时读到最新消息")
-        command.add_argument("--output", metavar="FILE", help="将结果写入新 JSON 文件，默认写到标准输出")
+        command.add_argument("--format", choices=("json", "text"), default="json", help="输出格式，默认 json。text 按发送人、时间和正文分段")
+        command.add_argument("--output", metavar="FILE", help="将指定格式的结果写入新文件，默认写到标准输出")
         command.add_argument("--max-pages", type=positive_int, default=80, metavar="N", help="最多向前加载多少页，默认 80")
     find.add_argument("--text", required=True, metavar="关键词", help="不区分大小写的字面匹配")
     find.add_argument("--context", type=int, default=2, metavar="N", help="每个命中前后各保留几条，默认 2，可设为 0")
@@ -586,14 +767,19 @@ def main():
                 result = read_history(getattr(args, kind), args.start, args.end, kind=kind, max_pages=args.max_pages)
         if args.command == "find":
             result = find_messages(result, args.text, args.context, args.limit)
+        if not listing and args.format == "text":
+            output = transcript(result)
+        else:
+            output = json.dumps(result, ensure_ascii=False, indent=2)
         if not listing and args.output:
-            save_history(result, args.output)
+            save_history(output, args.output)
             if args.command == "history":
                 result["message_count"] = len(result.pop("messages"))
             else:
                 result.pop("excerpts")
             result["output"] = str(Path(args.output).expanduser().resolve())
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+            output = json.dumps(result, ensure_ascii=False, indent=2)
+        print(output)
         return 3 if result.get("complete") is False else 0
     except ValueError as exc:
         parser.error(str(exc))
