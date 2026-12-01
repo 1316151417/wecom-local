@@ -179,10 +179,15 @@ def chat_controls(window, name, kind):
                 continue
             area_items = children(area)
             table = next((item for item in area_items if role(item) == "AXTable"), None)
-            # WeCom 5.0.9 reports both bars as vertical.
-            bars = [item for item in area_items if role(item) == "AXScrollBar"]
-            if table is not None and len(bars) == 2:
-                return area, table, bars[0]
+            if table is None:
+                continue
+            bar = get(area, "VerticalScrollBar")
+            if bar is None:
+                # Older layouts list the working bar first, sometimes labeling both vertical.
+                bar = next((item for item in area_items if role(item) == "AXScrollBar"
+                            and get(item, "Orientation") == "AXVerticalOrientation"), None)
+            if bar is not None:
+                return area, table, bar
     return None
 
 
