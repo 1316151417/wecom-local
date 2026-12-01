@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from datetime import date, datetime
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 
@@ -35,8 +35,8 @@ class ArchiveTest(unittest.TestCase):
         return {kind: name, "start": first, "end": last, "complete": not self.partial, "coverage": "测试范围",
                 "days": {d: v for d, v in self.data.items() if first <= d <= last}}
 
-    def sync(self, start=None, end=None):
-        return archive["sync"](self.root, "group", self.name, start, end, self.now, self.read)
+    def sync(self, start=None, end=None, **options):
+        return archive["sync"](self.root, "group", self.name, start, end, self.now, self.read, **options)
 
     def lookup(self):
         return archive["lookup"](self.root, "group", self.name, self.start, None, self.now.date())
@@ -104,6 +104,34 @@ class ArchiveTest(unittest.TestCase):
         self.assertFalse((folder / "2026-11-25.txt").exists())
         self.assertEqual(self.lookup()["missing"], [])
 
+    def test_incremental_refresh_leaves_historical_gaps_for_explicit_backfill(self):
+        july = date(2026, 7, 1)
+        self.partial = True
+        self.sync(july, july)
+        self.partial = False
+        self.sync(self.start, self.start)
+        self.sync(self.now.date(), self.now.date())
+        self.calls.clear()
+        self.now = self.now.replace(day=27)
+        self.assertEqual(self.sync()["refreshed"], [["2026-11-25", "2026-11-27"]])
+        self.assertEqual(self.sync(end=self.start)["refreshed"], [])
+        self.assertEqual(self.calls, [("2026-11-25", "2026-11-27")])
+        lookup = archive["lookup"](self.root, "group", self.name, None, None, self.now.date())
+        self.assertEqual(lookup["missing"], [["2026-07-01", "2026-11-22"], ["2026-11-24", "2026-11-24"]])
+        self.sync(july, july)
+        self.assertEqual(self.calls[-1], ("2026-07-01", "2026-07-01"))
+
+    def test_no_successful_sync_needs_a_start_before_reopening_the_client(self):
+        self.partial = True
+        self.sync(self.start)
+        self.calls.clear()
+        with self.assertRaisesRegex(ValueError, "尚无成功同步的日期"):
+            self.sync()
+        self.assertEqual(self.calls, [])
+        self.partial = False
+        self.sync(self.now.date())
+        self.assertEqual(self.calls, [("2026-11-25", "2026-11-25")])
+
     def test_backfill_and_deleted_file_read_only_missing_spans(self):
         self.now = self.now.replace(day=29)
         self.sync(date(2026, 11, 25), date(2026, 11, 26))
@@ -118,6 +146,93 @@ class ArchiveTest(unittest.TestCase):
         self.sync(self.start, date(2026, 11, 28))
         self.assertEqual(self.calls, [("2026-11-23", "2026-11-23")])
         self.assertTrue(day_file.is_file())
+
+    def test_sync_scopes_with_and_without_force(self):
+        first, last = date(2026, 11, 20), self.start
+        only_21 = ["2026-11-21", "2026-11-21"]
+        only_24 = ["2026-11-24", "2026-11-24"]
+        new_days = ["2026-11-26", "2026-11-27"]
+        cases = [
+            ({}, [new_days]),
+            ({"force": True}, [["2026-11-25", "2026-11-27"]]),
+            ({"start": first, "end": last}, [only_21]),
+            ({"start": first, "end": last, "force": True}, [["2026-11-20", "2026-11-23"]]),
+            ({"full": True}, [only_21, only_24, new_days]),
+            ({"full": True, "force": True}, [["2026-11-20", "2026-11-27"]]),
+        ]
+        for index, (options, expected) in enumerate(cases):
+            with self.subTest(options=options):
+                self.name = f"项目群{index}"
+                self.now = self.now.replace(day=26)
+                self.data["2026-11-23"] = ["未知发送人 11-23 09:00\n答复"]
+                self.sync(first, first)
+                self.sync(date(2026, 11, 22), last)
+                folder = Path(self.sync(date(2026, 11, 25), date(2026, 11, 25))["folder"])
+                self.data["2026-11-23"] = ["小陈 11-23 09:00\n答复"]
+                self.now = self.now.replace(day=27)
+                self.calls.clear()
+
+                result = self.sync(**options)
+                self.assertEqual(result["refreshed"], expected)
+                self.assertEqual(self.calls, list(map(tuple, expected)))
+                reread = any(lo <= last.isoformat() <= hi for lo, hi in expected)
+                sender = "小陈" if reread else "未知发送人"
+                self.assertEqual((folder / "2026-11-23.txt").read_text(), f"{sender} 11-23 09:00\n答复\n")
+
+    def test_partial_forced_read_preserves_sealed_days_and_can_be_retried(self):
+        folder = Path(self.sync(self.start)["folder"])
+        path = folder / "2026-11-23.txt"
+        before = path.read_bytes()
+        state = (folder / "_sync.json").read_bytes()
+        self.data.clear()
+        self.partial = True
+        result = self.sync(full=True, force=True)
+        self.assertEqual(result["refreshed"], [])
+        self.assertEqual(result["retry"][0]["start"], self.start.isoformat())
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual((folder / "_sync.json").read_bytes(), state)
+        self.partial = False
+        self.sync(self.start, self.start, force=True)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.lookup()["empty"], [["2026-11-23", "2026-11-24"]])
+
+    def test_full_requires_an_archive_and_uses_its_earliest_requested_date(self):
+        with self.assertRaisesRegex(ValueError, "首次同步"):
+            self.sync(full=True)
+        self.partial = True
+        self.sync(self.start)
+        self.partial = False
+        self.now = self.now.replace(day=27)
+        self.calls.clear()
+        self.sync(full=True)
+        self.assertEqual(self.calls, [("2026-11-23", "2026-11-27")])
+
+    def test_interrupted_rewrite_leaves_changed_counts_recoverable(self):
+        folder = Path(self.sync(self.start)["folder"])
+        self.data["2026-11-23"].append("补回的第二条")
+        self.data["2026-11-24"] = ["补回的第一条"]
+        end = date(2026, 11, 24)
+
+        def interrupted_write(path, content):
+            if path == folder / "2026-11-24.txt":
+                raise OSError("模拟写入中断")
+            archive["atomic_write"](path, content)
+
+        with patch.dict(archive["sync"].__globals__, {"atomic_write": interrupted_write}):
+            with self.assertRaises(OSError):
+                self.sync(self.start, end, force=True)
+        self.assertEqual(self.lookup()["missing"], [["2026-11-23", "2026-11-24"]])
+        self.sync(self.start, end)
+        self.assertEqual(self.lookup()["missing"], [])
+        days = json.loads((folder / "_sync.json").read_text())["days"]
+        self.assertEqual([days[d]["count"] for d in ("2026-11-23", "2026-11-24")], [2, 1])
+
+    def test_full_rejects_dates_before_opening_wecom(self):
+        for lo, hi in ((self.start, None), (None, self.start)):
+            with self.assertRaisesRegex(ValueError, "--full"):
+                archive["sync"](self.root, "contact", "12345", lo, hi, self.now, self.read, full=True)
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.root.exists())
 
     def test_contact_aliases_only_reattach_to_the_resolved_person(self):
         def reader(*args):

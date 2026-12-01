@@ -140,7 +140,7 @@ def ranges(days):
     return result
 
 
-def window(start, end, state, today):
+def window(start, end, state, today, *, resume=False):
     if start is None:
         if state is None:
             raise ValueError("首次同步请提供 --start YYYY-MM-DD。")
@@ -148,6 +148,11 @@ def window(start, end, state, today):
     end = end or today
     if start > end or end > today:
         raise ValueError("请使用起点不晚于终点、终点不晚于上海今天的日期范围。")
+    if resume:
+        latest = max(state["days"], default=None)
+        if latest is None:
+            raise ValueError("档案尚无成功同步的日期，请提供 --start YYYY-MM-DD。")
+        start = date.fromisoformat(latest)
     return date_span(start, end)
 
 
@@ -189,7 +194,9 @@ def read_days(read, kind, name, span):
     return batches, None
 
 
-def sync(root, kind, query, start, end, now, read=read_wecom, confirmed_aliases=()):
+def sync(root, kind, query, start, end, now, read=read_wecom, confirmed_aliases=(), *, full=False, force=False):
+    if full and (start is not None or end is not None):
+        raise ValueError("--full 使用档案最早请求日至今天的范围，不能与 --start 或 --end 合用。")
     today = now.date()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Keep lookup, alias registration and checkpoint updates consistent across sync processes.
@@ -212,7 +219,7 @@ def sync(root, kind, query, start, end, now, read=read_wecom, confirmed_aliases=
                 if existing["name"] == name or (number and employee_id(existing["name"]) == number):
                     folder, state = existing_folder, existing
                     break
-        days = window(start, end, state, today)
+        days = window(start, end, state, today, resume=start is None and not full)
         if state is None:
             state = {"name": name, "aliases": [], "since": days[0], "days": {}}
         state["name"] = name
@@ -228,16 +235,13 @@ def sync(root, kind, query, start, end, now, read=read_wecom, confirmed_aliases=
                 raise ValueError(f"别名 {alias} 已关联其他联系人。")
             verified.update(aliases(name, alias))
         state["aliases"] = sorted(set(state["aliases"]) | verified)
-        state["since"] = min(state["since"], days[0])
+        if start is not None:
+            state["since"] = min(state["since"], start.isoformat())
 
-        pending = []
-        for day in days:
-            item = state["days"].get(day)
-            if not item or not item["sealed"] or (item["count"] and not (folder / (day + ".txt")).is_file()):
-                pending.append(day)
+        spans = ranges(days) if force or folder is None else coverage(folder, state, days)["live_ranges"]
         refreshed, retry = [], []
         count = 0
-        for first, last in ranges(pending):
+        for first, last in spans:
             span = date_span(date.fromisoformat(first), date.fromisoformat(last))
             batches, reason = read_days(read, kind, name, span)
             if folder is None:
@@ -247,6 +251,13 @@ def sync(root, kind, query, start, end, now, read=read_wecom, confirmed_aliases=
             if batches is None:
                 retry.append({"start": first, "end": last, "reason": reason})
                 continue
+            # A crash between replacing day files and saving the new counts must
+            # leave a detectable gap instead of a sealed day with a stale count.
+            changed_counts = {day for day in span if day in state["days"]
+                              and state["days"][day]["count"] != len(batches.get(day, []))}
+            if changed_counts:
+                checkpoint = {day: record for day, record in state["days"].items() if day not in changed_counts}
+                save_state(folder, {**state, "days": checkpoint})
             for day in span:
                 blocks = batches.get(day, [])
                 path = folder / (day + ".txt")
@@ -258,7 +269,7 @@ def sync(root, kind, query, start, end, now, read=read_wecom, confirmed_aliases=
                 count += len(blocks)
             save_state(folder, state)
             refreshed.append([first, last])
-        if retry or not pending:
+        if retry or not spans:
             save_state(folder, state)
         return {"folder": str(folder), "refreshed": refreshed, "messages_written": count, "retry": retry}
 
@@ -284,14 +295,21 @@ def lookup(root, kind, query, start, end, today):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
-    for mode, help_text in (("sync", "按需增量同步"), ("lookup", "只读本地，列出文件与日期覆盖范围")):
-        cmd = sub.add_parser(mode, help=help_text)
+    for mode, help_text in (("sync", "默认增量更新，可指定日期区间或全量补缺"),
+                            ("lookup", "只读本地，列出文件与日期覆盖范围")):
+        cmd = sub.add_parser(mode, help=help_text, description=help_text)
         target = cmd.add_mutually_exclusive_group(required=True)
         target.add_argument("--group", help="完整群名")
         target.add_argument("--contact", help="姓名、工号、邮箱前缀或完整邮箱")
-        cmd.add_argument("--start", type=date.fromisoformat, metavar="YYYY-MM-DD", help="含当天，首次同步必填")
+        start_help = ("区间更新的起点，含当天。首次建档必填。默认增量从最近成功归档的日期续更"
+                      if mode == "sync" else "含当天，已有档案默认从最早请求日查询")
+        cmd.add_argument("--start", type=date.fromisoformat, metavar="YYYY-MM-DD", help=start_help)
         cmd.add_argument("--end", type=date.fromisoformat, metavar="YYYY-MM-DD", help="含当天，默认上海今天")
         if mode == "sync":
+            cmd.add_argument("--full", action="store_true",
+                             help="全量补缺，从档案最早请求日至今天检查缺口和未封存日期，与日期参数互斥")
+            cmd.add_argument("--force", action="store_true",
+                             help="强制重读所选范围内的每一天，包括已封存日期。可用于增量、区间或全量")
             cmd.add_argument("--alias", action="append", default=[], help="同时登记用户已确认的联系人别名，可重复")
     args = parser.parse_args()
     kind = "group" if args.group is not None else "contact"
@@ -301,7 +319,8 @@ def main():
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     try:
         if args.mode == "sync":
-            result = sync(ROOT, kind, query, args.start, args.end, now, confirmed_aliases=args.alias)
+            result = sync(ROOT, kind, query, args.start, args.end, now, confirmed_aliases=args.alias,
+                          full=args.full, force=args.force)
         else:
             result = lookup(ROOT, kind, query, args.start, args.end, now.date())
         print(json.dumps(result, ensure_ascii=False, indent=2))
