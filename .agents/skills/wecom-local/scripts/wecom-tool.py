@@ -787,7 +787,58 @@ def rendered_media_side(window_id, bounds, viewport):
     return None
 
 
-def read_row_details(area, bar, elements, rows, start_date, end_date, today, report=None, window_id=None):
+def read_visible_sender(element, row, bounds, viewport, window_id):
+    if row.sender or row.side:
+        return row
+    if not row.text:
+        side = standalone_image_side(element, bounds, row.time_label)
+        if side and frame(element) == bounds:
+            return replace(row, side=side)
+    for item in row_contents(element) if row.text else ():
+        body_text = role(item) == "AXTextArea" and get(item, "Value") == row.text
+        quote_box = role(item) == "AXButton" and get(item, "Title") == "按钮"
+        if not (body_text or quote_box):
+            continue
+        body = frame(item)
+        if body is None or not Quartz.CGRectContainsRect(bounds, body):
+            continue
+        side = bubble_side(bounds, body)
+        if side == "right":
+            return replace(row, side=side)
+        if side == "left" and body_text:
+            row = replace(row, side=side)
+        if (body_text and abs(Quartz.CGRectGetMidX(bounds) - Quartz.CGRectGetMidX(body)) < 6
+                and ("撤回了一条消息" in row.text or "加入了群聊" in row.text
+                     or GROUP_NOTICE.fullmatch(row.text.strip()))):
+            return replace(row, sender="系统", side=None)
+    if window_id and not row.side:
+        # A card caption can be inset; sample the bubble itself below any timestamp.
+        body_bounds = below_timestamp(element, bounds, row.time_label)
+        side = rendered_media_side(window_id, body_bounds, viewport)
+        if side and frame(element) == bounds:
+            return replace(row, side=side)
+    return row
+
+
+def read_visible_row(element, row, bounds, viewport, today, window_id, *, confirm_sender=False):
+    if bounds is None or not Quartz.CGRectIntersectsRect(bounds, viewport):
+        return None
+    visible = parse_row(element, visible_layout=True)
+    if (row.sender and visible.sender and row.sender != visible.sender) or not compatible_times(row, visible, today):
+        return None
+    if row.text and not visible.text:
+        return None
+    if confirm_sender and (row.text != visible.text or row.quoted_text != visible.quoted_text
+                           or (row.display_text and row.display_text != visible.display_text)):
+        return None
+    result = read_visible_sender(element, visible, bounds, viewport, window_id)
+    if confirm_sender and (not (result.side or result.sender) or frame(element) != bounds):
+        return None
+    return replace(result, time_label=row.time_label or visible.time_label, checked=True)
+
+
+def read_row_details(area, bar, elements, rows, start_date, end_date, today, report=None, window_id=None,
+                     retry_sender=False):
     viewport = frame(area)
     position = get(bar, "Value")
     if viewport is None:
@@ -827,50 +878,21 @@ def read_row_details(area, bar, elements, rows, start_date, end_date, today, rep
                 # The table scrolls before its recycled cells finish laying out their children.
                 time.sleep(0.035)
                 bounds = frame(element)
-            if bounds is None or not Quartz.CGRectIntersectsRect(bounds, viewport):
-                continue
-            visible = parse_row(element, visible_layout=True)
-            if (row.sender and visible.sender and row.sender != visible.sender) or not compatible_times(row, visible, today):
-                continue
-            row = replace(visible, time_label=row.time_label or visible.time_label, checked=True)
-            rows[index] = row
-            if anchor := day_for_label(row.time_label, today):
-                message_day = anchor[0]
-            if row.sender or row.side:
-                continue
-            if not row.text:
-                side = standalone_image_side(element, bounds, visible.time_label)
-                if side and frame(element) == bounds:
-                    rows[index] = replace(row, side=side)
-                    continue
-            for item in row_contents(element) if row.text else ():
-                body_text = role(item) == "AXTextArea" and get(item, "Value") == row.text
-                quote_box = row.quoted_text and role(item) == "AXButton" and get(item, "Title") == "按钮"
-                if not (body_text or quote_box):
-                    continue
-                body = frame(item)
-                if body is None or not Quartz.CGRectContainsRect(bounds, body):
-                    continue
-                side = bubble_side(bounds, body)
-                if side == "right":
-                    rows[index] = replace(row, side=side)
-                    break
-                if side == "left" and body_text:
-                    rows[index] = replace(row, side=side)
-                if (body_text and abs(Quartz.CGRectGetMidX(bounds) - Quartz.CGRectGetMidX(body)) < 6
-                        and ("撤回了一条消息" in row.text or "加入了群聊" in row.text
-                             or GROUP_NOTICE.fullmatch(row.text.strip()))):
-                    rows[index] = replace(row, sender="系统")
-                    break
-            # A URL or an event title can be inset well inside its card. Use
-            # the rendered bubble whenever AX geometry leaves the side ambiguous.
-            if window_id and not rows[index].side and not rows[index].sender:
-                # WeCom can add or remove a timestamp as pages are loaded. On a
-                # short image the label can occupy half of the original sampling band.
-                body_bounds = below_timestamp(element, bounds, visible.time_label)
-                side = rendered_media_side(window_id, body_bounds, viewport)
-                if side and frame(element) == bounds:
-                    rows[index] = replace(row, side=side)
+            details = read_visible_row(element, row, bounds, viewport, today, window_id)
+            if retry_sender and (details is None or not (details.sender or details.side)):
+                # WeCom can expose the text before laying out its bubble. Keep this
+                # AXRow in view and accept only matching content with a stable frame.
+                known = details or row
+                confirmed = wait_for(
+                    lambda: read_visible_row(element, known, frame(element), viewport, today, window_id,
+                                             confirm_sender=True),
+                    seconds=0.3,
+                )
+                details = confirmed or details
+            if details is not None:
+                rows[index] = details
+                if anchor := day_for_label(details.time_label, today):
+                    message_day = anchor[0]
     finally:
         if moved:
             set_value(bar, "Value", position)
@@ -1015,7 +1037,8 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
     area, scrollbar, previous_elements = snapshot()
     today = datetime.now(SHANGHAI).date()
     history_elements, rows = parse_recent_rows(previous_elements, start_date, today, report)
-    read_row_details(area, scrollbar, history_elements, rows, start_date, end_date or today, today, report, window_id)
+    read_row_details(area, scrollbar, history_elements, rows, start_date, end_date or today, today, report, window_id,
+                     kind == "contact")
     status = "尚未确认起点"
     for page in count():
         oldest = min((anchor[0] for row in rows if (anchor := day_for_label(row.time_label, today))), default=None)
@@ -1050,7 +1073,8 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
             if merged is None:
                 status = "两次读取没有可验证的重叠，起点未确认"
                 break
-        read_row_details(area, scrollbar, elements, merged, start_date, end_date or today, today, None, window_id)
+        read_row_details(area, scrollbar, elements, merged, start_date, end_date or today, today, None, window_id,
+                         kind == "contact")
         if len(merged) == len(rows):
             rows = merged
             status = "未加载更早消息，起点未确认"

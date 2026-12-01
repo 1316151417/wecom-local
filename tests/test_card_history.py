@@ -308,6 +308,50 @@ class HistoryPagingTest(unittest.TestCase):
                     result = tool["read_history"](name, date(2026, 8, 26), date(2026, 8, 26), kind="group", max_pages=1)
                     self.assertIsNone(result["messages"][-1]["sender"])
 
+    def test_direct_chat_waits_for_the_same_text_bubble_to_acquire_a_frame(self):
+        rect = tool["Quartz"].CGRectMake
+        day = date(2026, 11, 26)
+        original = tool["Row"](None, "2026-11-26 12:32", "答复", [])
+        bounds = rect(100, 110, 870, 52)
+        for left_inset, side in ((26, "left"), (644, "right")):
+            with self.subTest(side=side):
+                body_frames = iter([None, rect(100 + left_inset, 125, 200, 22)])
+                rows = [original]
+
+                def layout(element):
+                    if element == "body":
+                        return next(body_frames)
+                    return bounds if element == "row" else rect(100, 100, 870, 419)
+
+                with patch.dict(tool["read_row_details"].__globals__, {
+                    "parse_row": lambda *args, **kwargs: original, "frame": layout,
+                    "get": lambda el, key: 1.0 if el == "bar" else original.text,
+                    "role": lambda _: "AXTextArea", "row_contents": lambda _: ["body"],
+                }):
+                    tool["read_row_details"]("area", "bar", ["row"], rows, day, day, day, retry_sender=True)
+                self.assertEqual(rows[0].side, side)
+                self.assertEqual(rows[0].text, original.text)
+
+    def test_sender_retry_rejects_recycled_content_and_moving_frames(self):
+        rect = tool["Quartz"].CGRectMake
+        day = date(2026, 11, 26)
+        original = tool["Row"](None, "12:32", "同一行", ["引用"])
+        bounds = rect(100, 110, 870, 52)
+        viewport = rect(100, 100, 870, 419)
+        for visible, final_bounds in (
+            (replace(original, text="另一条"), bounds),
+            (replace(original, quoted_text=[]), bounds),
+            (replace(original, time_label="13:01"), bounds),
+            (original, rect(100, 160, 870, 52)),
+        ):
+            with self.subTest(visible=visible, final_bounds=final_bounds):
+                with patch.dict(tool["read_visible_row"].__globals__, {
+                    "parse_row": lambda *args, **kwargs: replace(visible, side="left"),
+                    "frame": lambda _: final_bounds,
+                }):
+                    self.assertIsNone(tool["read_visible_row"](
+                        "row", original, bounds, viewport, day, None, confirm_sender=True))
+
     def test_group_notices_require_centered_text_without_a_named_sender(self):
         rect = tool["Quartz"].CGRectMake
         notices = ["以上为附带的28条聊天记录", "小王修改群名为“研发讨论”", "语音通话已退出，通话时长14:59",
