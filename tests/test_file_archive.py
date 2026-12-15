@@ -1,6 +1,7 @@
 import json
 import os
 import runpy
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -121,16 +122,204 @@ class ArchiveTest(unittest.TestCase):
         self.sync(july, july)
         self.assertEqual(self.calls[-1], ("2026-07-01", "2026-07-01"))
 
-    def test_no_successful_sync_needs_a_start_before_reopening_the_client(self):
+    def test_empty_archive_resumes_from_saved_since_without_a_new_start(self):
         self.partial = True
         self.sync(self.start)
         self.calls.clear()
-        with self.assertRaisesRegex(ValueError, "尚无成功同步的日期"):
-            self.sync()
-        self.assertEqual(self.calls, [])
         self.partial = False
+        self.assertEqual(self.sync()["status"], "synced")
+        self.assertEqual(self.calls, [("2026-11-23", "2026-11-25")])
+
+    def test_quiet_month_advances_checkpoint_without_changing_last_message_date(self):
+        self.sync(self.start)
+        self.now = datetime(2026, 12, 30, 21, tzinfo=TZ)
+        result = self.sync()
+        self.assertEqual(result["message_count_delta"], 0)
+        self.assertEqual(result["messages_written"], 1)
+        result = self.sync()
+        self.assertEqual(result["status"], "empty")
+        self.assertEqual(result["messages_written"], 0)
+        self.assertEqual(result["retry"], [])
+        folder = Path(result["folder"])
+        self.assertFalse((folder / "2026-12-30.txt").exists())
+        for obj in (result, self.lookup(), json.loads((folder / "_sync.json").read_text()),
+                    archive["status"](self.root, self.now.date())["results"][0]):
+            self.assertEqual(obj["last_message_date"], "2026-11-25")
+            self.assertEqual(obj["last_checked_at"], "2026-12-30T21:00:00+08:00")
+            self.assertEqual(obj["synced_through"], obj["last_checked_at"])
+        self.now = self.now.replace(hour=22)
+        self.data["2026-12-30"] = ["又有新消息了"]
+        self.assertEqual(self.sync()["message_count_delta"], 1)
+        self.assertEqual(self.lookup()["last_message_date"], "2026-12-30")
+        self.assertEqual(self.calls[-1], ("2026-12-30", "2026-12-30"))
+
+    def test_archived_day_and_recent_check_are_different_and_backfill_does_not_regress(self):
+        self.data.clear()
+        result = self.sync(self.start, self.start)
+        self.assertEqual(result["status"], "empty")
+        self.assertEqual(result["synced_through"], "2026-11-23T23:59:59+08:00")
+        self.assertEqual(result["last_checked_at"], "2026-11-25T15:00:00+08:00")
+        self.assertEqual(self.sync(self.start, self.start)["status"], "up_to_date")
+        self.sync()
+        self.now = self.now.replace(hour=20)
+        result = self.sync(self.start, self.start, force=True)
+        self.assertEqual(result["synced_through"], "2026-11-25T15:00:00+08:00")
+        self.assertEqual(result["last_checked_at"], "2026-11-25T20:00:00+08:00")
+
+    def observe(self, code, start=None, **options):
+        def reader(*args):
+            return {**self.read(*args), "complete": code == "complete", "coverage_code": code,
+                    "checked_at": "2026-11-25T15:01:38+08:00"}
+        return archive["sync"](self.root, "group", self.name, start, None, self.now, reader, **options)
+
+    def test_no_rows_persists_the_check_not_coverage_and_new_messages_can_arrive(self):
+        self.data.clear()
+        result = self.observe("no_rows", self.start)
+        self.assertEqual(result["status"], "no_rows")
+        self.assertEqual(result["retry"], [])
+        self.assertEqual(result["refreshed"], [])
+        self.assertIsNone(result["synced_through"])
+        self.assertEqual(result["last_checked_at"], "2026-11-25T15:01:38+08:00")
+        lookup = self.lookup()
+        self.assertEqual(lookup["last_check"]["status"], "no_rows")
+        self.assertEqual(lookup["last_checked_at"], result["last_checked_at"])
+        self.assertEqual(lookup["missing"], [["2026-11-23", "2026-11-25"]])
+        self.assertEqual(lookup["empty"], [])
+        self.assertEqual(len(self.calls), 1)
+        self.data["2026-11-25"] = ["新消息"]
+        self.assertEqual(self.observe("complete")["synced_through"], result["last_checked_at"])
+        self.assertEqual(self.lookup()["last_check"]["status"], "synced")
+
+    def test_no_rows_with_existing_messages_keeps_old_files_and_stops_after_one_gap(self):
+        self.sync(self.start, self.start)
         self.sync(self.now.date())
-        self.assertEqual(self.calls, [("2026-11-25", "2026-11-25")])
+        prior = self.lookup()
+        self.calls.clear()
+        self.data.clear()
+        result = self.observe("no_rows", date(2026, 11, 20))
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["retry"], [])
+        self.assertEqual(len(result["unverified"]), 2)
+        self.assertEqual(self.calls, [("2026-11-20", "2026-11-22")])
+        self.assertEqual(result["synced_through"], prior["synced_through"])
+        self.assertEqual(self.lookup()["files"], prior["files"])
+        self.observe("no_rows", full=True, force=True)
+        self.assertEqual(self.lookup()["files"], prior["files"])
+
+    def test_boundary_preserves_first_day_separately_and_archives_verified_suffix(self):
+        result = self.observe("history_boundary", date(2026, 7, 1))
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["retry"], [])
+        self.assertEqual(result["refreshed"], [["2026-11-24", "2026-11-25"]])
+        self.assertEqual(result["message_count_delta"], 1)
+        self.assertEqual(result["unverified"][0]["end"], "2026-11-23")
+        prior = self.lookup()
+        self.assertEqual(prior["missing"], [["2026-11-23", "2026-11-23"]])
+        self.assertEqual(len(prior["files"]), 1)
+        path = Path(prior["partial_files"][0])
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(path.read_text())["messages"], self.data["2026-11-23"])
+        self.data["2026-11-23"] = ["不同内容"]
+        self.observe("history_boundary", self.start, force=True)
+        self.assertNotEqual(json.loads(path.read_text())["messages"], self.data["2026-11-23"])
+        self.sync(self.start)
+        self.assertEqual(self.lookup()["partial_files"], [])
+        self.assertEqual(len(self.lookup()["files"]), 2)
+
+    def test_unknown_partial_does_not_promote_days_or_guess_empty(self):
+        result = self.observe("partial", self.start)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(len(result["retry"]), 1)
+        self.assertIsNone(result["synced_through"])
+        self.assertEqual(self.lookup()["files"], [])
+        with self.assertRaisesRegex(ValueError, "空消息表"):
+            self.observe("no_rows")
+
+    def test_batch_only_visits_existing_archives_once_and_separates_errors_and_no_rows(self):
+        self.enterContext(patch.dict(archive["sync_all"].__globals__, {
+            "datetime": Mock(now=Mock(return_value=self.now)),
+        }))
+        self.enterContext(patch("sys.stderr"))
+        for name in ("A", "B", "C"):
+            self.name = name
+            self.sync(self.start)
+        self.data.clear()
+        self.partial = True
+        self.name = "D"
+        self.sync(self.start)
+        self.partial = False
+        visited = []
+
+        def reader(*args):
+            name = args[1].split("=")[-1]
+            visited.append(name)
+            if name == "B":
+                raise ValueError("单个会话点击失败")
+            if name == "D":
+                return {**self.read(*args), "complete": False, "coverage_code": "no_rows"}
+            return self.read(*args)
+
+        result = archive["sync_all"](self.root, self.start, self.now.date(), read=reader)
+        self.assertEqual(visited, list("ABCD"))
+        self.assertEqual(result["counts"], {"empty": 2, "error": 1, "no_rows": 1})
+        self.assertEqual(result["message_count_delta"], -2)
+        self.assertEqual(result["not_attempted"], 0)
+        unavailable = Mock(side_effect=archive["ClientUnavailable"]("不可用"))
+        result = archive["sync_all"](self.root, self.start, self.now.date(), read=unavailable, force=True)
+        self.assertEqual(result["not_attempted"], 3)
+        self.assertEqual(unavailable.call_count, 1)
+
+    def test_batch_preserves_client_error_and_skips_remaining_chats(self):
+        for self.name in ("A", "B"):
+            self.sync(self.start)
+        before = {p: p.read_bytes() for p in self.root.rglob("_sync.json")}
+        error = "Mac 已锁屏，无法读取企微窗口。请解锁后再同步。"
+        failure = subprocess.CompletedProcess([], 4, json.dumps({"error": error}))
+        with patch.object(subprocess, "run", return_value=failure) as run, patch("sys.stderr"), \
+                patch.dict(archive["sync_all"].__globals__, {"datetime": Mock(now=Mock(return_value=self.now))}):
+            result = archive["sync_all"](self.root, None, None)
+        run.assert_called_once()
+        self.assertEqual(result["not_attempted"], 1)
+        self.assertEqual(result["results"][0]["error"], error)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("_sync.json")})
+
+    def test_cli_handles_source_exit_three_without_retrying_empty_chats(self):
+        # Isolate both the archives and the paired client executable.
+        home = Path(self.temp.name)
+        cli = home / ".agents/skills/wecom-local-history/scripts/archive.py"
+        source = home / ".agents/skills/wecom-local/scripts/wecom-tool.py"
+        for path in (cli, source):
+            path.parent.mkdir(parents=True)
+        shutil.copy(SCRIPT, cli)
+        source.write_text('''#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+_, _, group, _, start, _, end, *_ = sys.argv
+name = group.split("=", 1)[1]
+with (Path.home() / "calls").open("a") as log:
+    print(name, file=log)
+code = {"空表": "no_rows", "无新消息": "complete", "中断": "partial"}[name]
+print(json.dumps(dict(group=name, start=start, end=end, complete=code == "complete",
+                      coverage_code=code, coverage="测试", days={})))
+sys.exit(0 if code == "complete" else 3)
+''')
+        source.chmod(0o700)
+
+        def run(*args, expected=0):
+            result = subprocess.run([str(cli), *args], capture_output=True,
+                                    env={**os.environ, "HOME": str(home)}, text=True)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            return json.loads(result.stdout)
+
+        today = datetime.now(TZ).date().isoformat()
+        self.assertEqual(run("sync", "--group", "空表", "--start", today)["status"], "no_rows")
+        self.assertEqual(run("sync", "--group", "无新消息", "--start", today)["status"], "empty")
+        self.assertEqual(run("sync", "--all")["counts"], {"empty": 1, "no_rows": 1})
+        self.assertEqual(run("status")["total"], 2)
+        self.assertEqual(run("lookup", "--group", "空表")["last_check"]["status"], "no_rows")
+        self.assertEqual(run("sync", "--group", "中断", "--start", today, expected=3)["status"], "partial")
+        self.assertEqual(run("sync", "--all", expected=3)["counts"], {"empty": 1, "no_rows": 1, "partial": 1})
+        self.assertEqual((home / "calls").read_text().splitlines().count("空表"), 3)
 
     def test_backfill_and_deleted_file_read_only_missing_spans(self):
         self.now = self.now.replace(day=29)

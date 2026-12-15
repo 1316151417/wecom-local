@@ -49,6 +49,10 @@ class HistoryError(RuntimeError):
     """The app could not be navigated or its message list identified."""
 
 
+class ClientUnavailable(HistoryError):
+    """Trying other conversations cannot fix this client-wide problem."""
+
+
 @dataclass(frozen=True)
 class Row:
     sender: str | None
@@ -123,22 +127,31 @@ def restore_main_window(app):
 
 
 def connect():
+    session = Quartz.CGSessionCopyCurrentDictionary() or {}
+    if session.get("CGSSessionScreenIsLocked"):
+        raise ClientUnavailable("Mac 已锁屏，无法读取企微窗口。请解锁后再同步。")
     if not AX.AXIsProcessTrusted():
-        raise HistoryError("运行脚本的应用没有 macOS 辅助功能权限。")
+        raise ClientUnavailable("运行脚本的应用没有 macOS 辅助功能权限。")
     processes = NSRunningApplication.runningApplicationsWithBundleIdentifier_(BUNDLE_ID)
+    if len(processes) > 1:
+        # A second process can be short-lived while the app is starting up.
+        time.sleep(1)
+        processes = NSRunningApplication.runningApplicationsWithBundleIdentifier_(BUNDLE_ID)
+    if not processes:
+        raise ClientUnavailable("请启动一个已登录的 Mac 企业微信客户端。")
     if len(processes) != 1:
-        raise HistoryError("请启动一个已登录的 Mac 企业微信客户端。")
+        raise ClientUnavailable(f"macOS 返回了 {len(processes)} 个企微进程，暂时无法唯一确定客户端。")
     application = processes[0]
     # An already running WeCom can have no AX window until it receives a reopen event.
     try:
         subprocess.run(["/usr/bin/open", "-b", BUNDLE_ID], check=True, capture_output=True, timeout=5)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        raise HistoryError("macOS 未能唤起企业微信。请从程序坞打开企微「消息」窗口后重试。") from exc
+        raise ClientUnavailable("macOS 未能唤起企业微信。请从程序坞打开企微「消息」窗口后重试。") from exc
     app = AX.AXUIElementCreateApplication(application.processIdentifier())
     window = wait_for(lambda: restore_main_window(app), seconds=6)
     if window is None:
         count = len(get(app, "Windows") or ())
-        raise HistoryError(f"已唤起企业微信，辅助功能返回 {count} 个窗口，仍无法定位可用的主窗口。请在企微显示「消息」页面后重试。")
+        raise ClientUnavailable(f"已唤起企业微信，辅助功能返回 {count} 个窗口，仍无法定位可用的主窗口。请在企微显示「消息」页面后重试。")
     AX.AXUIElementPerformAction(window, "AXRaise")
     return application, app, window
 
@@ -149,7 +162,7 @@ def conversation_panel(window):
             role(item) == "AXButton" and get(item, "Help") == "发起群聊" for item in children(panel)
         ):
             return panel
-    raise HistoryError("找不到会话列表，请先打开企微的「消息」页面。")
+    raise ClientUnavailable("找不到会话列表，请先打开企微的「消息」页面。")
 
 
 def direct_tables(panel):
@@ -223,22 +236,30 @@ def search_chats(app, window, query, kind):
     search = next((i for i in children(panel) if role(i) == "AXTextField"), None)
     if search is None or not set_value(search, "Focused", True):
         raise HistoryError("找不到可输入的企微搜索框。")
-    if get(search, "Value"):
-        if not set_value(search, "Value", ""):
-            raise HistoryError("未能清除上一次搜索。")
-        if wait_for(lambda: True if search_rows(app, kind) is None else None) is None:
-            raise HistoryError("企微仍在展示上一次的搜索结果。")
-    if not set_value(search, "Value", query):
-        raise HistoryError("企微搜索框无法输入关键词。")
-    # WeCom searches asynchronously and can populate groups after drawing the footer.
-    time.sleep(0.55)
-    matches = wait_for(lambda: search_rows(app, kind))
-    if matches == []:
-        wait_for(lambda: search_rows(app, kind) or None, seconds=1.5)
-        matches = search_rows(app, kind)
-    if matches is None or get(search, "Value") != query:
-        raise HistoryError("未能确认企微搜索结果，请检查「消息」页面。")
-    return search, matches
+    # Refresh an unconfirmed result panel once, before any click. A changed
+    # query or an explicitly empty result must not trigger another search.
+    for attempt in range(2):
+        value = get(search, "Value")
+        if attempt and value != query:
+            break
+        if value:
+            if not set_value(search, "Value", ""):
+                raise HistoryError("未能清除上一次搜索。")
+            if wait_for(lambda: True if search_rows(app, kind) is None else None) is None:
+                raise HistoryError("企微仍在展示上一次的搜索结果。")
+        if not set_value(search, "Value", query):
+            raise HistoryError("企微搜索框无法输入关键词。")
+        # WeCom searches asynchronously and can populate groups after drawing the footer.
+        time.sleep(0.55)
+        matches = wait_for(lambda: search_rows(app, kind))
+        if matches == []:
+            wait_for(lambda: search_rows(app, kind) or None, seconds=1.5)
+            matches = search_rows(app, kind)
+        if get(search, "Value") != query:
+            break
+        if matches is not None:
+            return search, matches
+    raise HistoryError("未能确认企微搜索结果，请检查「消息」页面。")
 
 
 def row_click_position(application, row):
@@ -338,12 +359,19 @@ def open_chat(application, app, window, name, kind):
     controls = chat_controls(window, name, kind)
     if controls is not None:
         return controls
-    search, matches = search_chats(app, window, name, kind)
+    # The full title can include nicknames and produce an offscreen result.
+    # Narrow the search by employee ID but still require the exact full title.
+    number = re.search(r"[（(]([0-9]{5,})[）)]$", name) if kind == "contact" else None
+    query = number[1] if number else name
+    search, matches = search_chats(app, window, query, kind)
+    if number and not any(label == name for label, _ in matches):
+        query = name
+        search, matches = search_chats(app, window, query, kind)
     if not any(label == name for label, _ in matches):
         raise HistoryError("企微搜索中没有找到名称和类型都匹配的会话。")
 
     def exact_row():
-        if get(search, "Value") != name:
+        if get(search, "Value") != query:
             raise HistoryError("读取前企微搜索条件已改变，请重试。")
         results = [row for label, row in (search_rows(app, kind) or ()) if label == name]
         if len(results) > 1:
@@ -551,6 +579,12 @@ def parse_row(row, *, visible_layout=False):
             if title and title != "按钮":
                 sender = re.sub(r"\s*\(\d{5,}\)$", "", title)
         if not bodies and kind in ("AXStaticText", "AXText") and isinstance(value, str):
+            # The label immediately after a play icon is elapsed media time.
+            # A real message timestamp may precede that icon in the same row.
+            if (index - 1 in components and re.fullmatch(r"(?:\d+:)?\d{2}:[0-5]\d", value.strip())
+                    and get(elements[index - 1], "Description") == "wwsecurity play action play 40"):
+                components[index] = f"[播放时长 {value.strip()}]"
+                continue
             time_label = time_label or TIME_LABEL.fullmatch(value.strip())
         if kind == "AXTextArea" and isinstance(value, str) and value:
             bodies.append((index, element, value))
@@ -1001,14 +1035,32 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
 
     last_position = None
     last_advance = time.monotonic()
+    empty_since = None
     while True:
         controls = chat_controls(window, name, kind)
         if controls is None:
             raise HistoryError("会话窗口在读取过程中改变。")
-        area, table, bar = controls
-        position = get(bar, "Value")
-        if position == 1.0 or get(bar, "Enabled") is False:
+        area, table, scrollbar = controls
+        position = get(scrollbar, "Value")
+        if position == 1.0 or get(scrollbar, "Enabled") is False:
+            # Capture the newest snapshot, not the end of a potentially long backfill.
+            checked_at = datetime.now(SHANGHAI)
+            previous_elements = table_rows(table)
+            if previous_elements:
+                break
+            # WeCom can expose the correct title before the first rows arrive.
+            # Recheck both the conversation and scroll position as it settles.
+            if empty_since is None:
+                empty_since = time.monotonic()
+            if time.monotonic() - empty_since < 1.5:
+                time.sleep(0.15)
+                continue
+            native_rows = get(table, "Rows")
+            row_count = get(table, "RowCount")
+            if native_rows or row_count not in (None, 0) or (native_rows is None and row_count is None):
+                raise HistoryError("无法确认企微消息表的行数。")
             break
+        empty_since = None
         # Reopening a chat can restore an old viewport. Each jump may load one
         # more page towards the present, independently of the requested lookback.
         elements = table_rows(table)
@@ -1019,7 +1071,7 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
         elif now - last_advance >= 3:
             raise HistoryError("企微未继续向下加载，无法确认已滚到最新消息。")
         report(f"正在回到最新消息，窗口已加载 {len(elements)} 行")
-        if not set_value(bar, "Value", 1.0):
+        if not set_value(scrollbar, "Value", 1.0):
             if AX.AXUIElementPerformAction(area, "AXScrollDownByPage") != AX.kAXErrorSuccess:
                 raise HistoryError("无法滚动到会话的最新消息。")
         time.sleep(0.15)
@@ -1034,23 +1086,25 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
             return None
         return area, scrollbar, elements
 
-    area, scrollbar, previous_elements = snapshot()
-    today = datetime.now(SHANGHAI).date()
+    today = checked_at.date()
     history_elements, rows = parse_recent_rows(previous_elements, start_date, today, report)
     read_row_details(area, scrollbar, history_elements, rows, start_date, end_date or today, today, report, window_id,
                      kind == "contact")
     status = "尚未确认起点"
+    coverage_code = "partial"
     for page in count():
         oldest = min((anchor[0] for row in rows if (anchor := day_for_label(row.time_label, today))), default=None)
         report(f"已向前翻 {page} 页，累计 {len(rows)} 行，最早日期 {oldest or '待确认'}")
         if oldest and oldest < start_date:
             status = "已越过起点"
+            coverage_code = "complete"
             break
         if page == max_pages:
             status = "达到翻页上限，起点未确认"
             break
         if not rows:
-            status = "企微未提供可读消息行"
+            status = "已核对会话，消息表持续为空，无法核实更早历史"
+            coverage_code = "no_rows"
             break
         if not set_value(scrollbar, "Value", 0.0):
             if AX.AXUIElementPerformAction(area, "AXScrollUpByPage") != AX.kAXErrorSuccess:
@@ -1059,6 +1113,8 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
         updated = wait_for(lambda: snapshot(previous_elements), seconds=2)
         if updated is None:
             status = "未加载更早消息，起点未确认"
+            if oldest:
+                coverage_code = "history_boundary"
             break
         area, scrollbar, elements = updated
         overlap = common_rows(elements, history_elements)
@@ -1078,6 +1134,8 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
         if len(merged) == len(rows):
             rows = merged
             status = "未加载更早消息，起点未确认"
+            if oldest:
+                coverage_code = "history_boundary"
             break
         overlap = len(elements) + len(rows) - len(merged)
         history_elements = elements + history_elements[overlap:]
@@ -1090,12 +1148,13 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
     result = []
     message_day = clock = None
     last_anchor = None
-    for row in rows:
+    for index, row in enumerate(rows):
         resolved = day_for_label(row.time_label, today)
         if resolved:
             message_day, clock = resolved
             if last_anchor is not None and message_day < last_anchor:
-                raise HistoryError("客户端时间标签出现倒序，无法可靠判断日期范围。")
+                raise HistoryError(f"客户端时间标签出现倒序（第 {index + 1} 行，{last_anchor} → {message_day}），"
+                                   "无法可靠判断日期范围。")
             last_anchor = message_day
         if message_day is None or message_day < start_date or (end_date and message_day > end_date):
             continue
@@ -1124,7 +1183,8 @@ def read_history(name: str, start_date: date, end_date: date | None, *, kind: st
         result.append(message)
     return {
         kind: name, "start": start_date.isoformat(), "end": end_date.isoformat() if end_date else None,
-        "complete": status == "已越过起点", "coverage": status, "messages": result,
+        "checked_at": checked_at.isoformat(timespec="seconds"), "coverage_code": coverage_code,
+        "complete": coverage_code == "complete", "coverage": status, "messages": result,
     }
 
 
@@ -1236,7 +1296,7 @@ def page_limit(text):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, epilog="默认输出 UTF-8 JSON。退出码 0 表示成功，1 为读取失败，2 为参数错误，3 为取得部分历史。")
+    parser = argparse.ArgumentParser(description=__doc__, epilog="默认输出 UTF-8 JSON。退出码 0 表示成功，1 为读取失败，2 为参数错误，3 为取得部分历史，4 为客户端不可用。")
     commands = parser.add_subparsers(dest="command", required=True)
     for command, summary, query_help in (
         ("groups", "浏览近期群聊或按群名搜索", "群名关键词"),
@@ -1306,8 +1366,10 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     except (HistoryError, OSError) as exc:
-        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
-        return 1
+        # The archive consumes daily-text as JSON, while progress remains on stderr.
+        stream = sys.stdout if args.command == "history" and args.format == "daily-text" else sys.stderr
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=stream)
+        return 4 if isinstance(exc, ClientUnavailable) else 1
 
 
 if __name__ == "__main__":

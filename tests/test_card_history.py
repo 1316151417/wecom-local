@@ -37,6 +37,19 @@ class CardHistoryTest(unittest.TestCase):
         self.assertIsNone(row.time_label)
         self.assertEqual(row.display_text, body)
 
+    def test_playback_duration_does_not_move_yesterdays_messages_to_today(self):
+        sender = {"Role": "AXButton", "Title": "同事"}
+        play = {"Role": "AXImage", "Description": "wwsecurity play action play 40"}
+        for duration in ("01:16", "00:30"):
+            label = {"Role": "AXStaticText", "Value": duration}
+            row = tool["parse_row"]([sender, play, label])
+            self.assertIsNone(row.time_label)
+            self.assertIn(f"[播放时长 {duration}]", row.display_text)
+            time = {"Role": "AXStaticText", "Value": "昨天 11:05"}
+            self.assertEqual(tool["parse_row"]([sender, time, play, label]).time_label, "昨天 11:05")
+            self.assertEqual(tool["parse_row"]([sender, label, play]).time_label, duration)
+            self.assertEqual(tool["parse_row"]([sender, {"Role": "AXImage"}, label]).time_label, duration)
+
     def test_rich_caption_with_same_control_url_prints_the_target_once(self):
         url = "https://example.com/detail"
         styled = NSMutableAttributedString.alloc().initWithString_("详情")
@@ -427,6 +440,50 @@ class HistoryPagingTest(unittest.TestCase):
         self.assertEqual([m["text"] for m in result["messages"]], ["a", "b", "c"])
         result, _ = self.history([["a", "b", "c"], ["boundary", "x"]], source)
         self.assertFalse(result["complete"])
+        self.assertEqual(result["coverage_code"], "partial")
+
+    def test_initial_blank_table_waits_for_rows_before_classifying_a_quiet_range(self):
+        source = {"old": tool["Row"]("同事", "2026-07-31 12:00", "两个月前", [])}
+        result, parsed = self.history([[], ["old"]], source)
+        self.assertEqual(parsed, ["old"])
+        self.assertEqual(result["coverage_code"], "complete")
+        self.assertEqual(result["messages"], [])
+        self.assertTrue(result["checked_at"].endswith("+08:00"))
+
+    def test_real_reverse_dates_still_reject_the_read(self):
+        rows = {i: tool["Row"]("同事", t, "消息", []) for i, t in enumerate(
+            ["2026-08-31 09:00", "2026-09-02 11:00", "2026-09-01 10:00"])}
+        with self.assertRaisesRegex(tool["HistoryError"], "时间标签出现倒序"):
+            self.history([list(rows)], rows)
+
+    def test_stable_empty_table_is_distinct_from_unreadable_ax_attributes(self):
+        for count in (0, None, 3):
+            with self.subTest(count=count), patch.dict(tool["read_history"].__globals__, {
+                "connect": lambda: (None, None, None), "open_chat": lambda *_: None,
+                "chat_window_id": lambda *_: None, "chat_controls": lambda *_: ("area", "table", "bar"),
+                "get": lambda _, attr: {"Value": 1.0, "RowCount": count}.get(attr),
+                "read_row_details": lambda *_: None,
+            }), patch.object(tool["time"], "monotonic", side_effect=range(20)), patch.object(tool["time"], "sleep"):
+                def read():
+                    return tool["read_history"]("群", date(2026, 9, 1), date(2026, 9, 2), kind="group", max_pages=8)
+                if count != 0:
+                    with self.assertRaisesRegex(tool["HistoryError"], "行数"):
+                        read()
+                    continue
+                result = read()
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["coverage_code"], "no_rows")
+                daily = tool["daily_transcript"](result)
+                self.assertEqual(daily["days"], {})
+                self.assertEqual(daily["coverage_code"], "no_rows")
+                self.assertEqual(daily["checked_at"], result["checked_at"])
+
+    def test_only_a_dated_boundary_is_usable_for_a_partial_archive(self):
+        with patch.dict(tool["read_history"].__globals__, {"wait_for": lambda *_a, **_kw: None}):
+            for label, code in [("2026-09-01 11:00", "history_boundary"), (None, "partial")]:
+                result, _ = self.history([["first"]], {"first": tool["Row"]("同事", label, "消息", [])})
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["coverage_code"], code)
 
     def test_short_range_in_a_preloaded_table_only_parses_the_needed_tail(self):
         row = tool["Row"]

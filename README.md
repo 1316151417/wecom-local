@@ -38,3 +38,16 @@ cd .agents/skills/wecom-local
 ```
 
 `history` 和 `find` 默认返回 JSON。加 `--format text` 可按“发送人、时间、换行正文”的格式显示聊天记录，加 `--output 聊天记录.txt` 可保存为新文件。
+
+## 查看同步进度和批量更新
+
+在仓库根目录运行。第一条命令只查本地，第二条会操作企微窗口，逐个更新所有已建档的群聊和单聊。
+
+```sh
+.agents/skills/wecom-local-history/scripts/archive.py status
+.agents/skills/wecom-local-history/scripts/archive.py sync --all
+```
+
+例如，最后一条消息在 10 月 10 日，12 月 14 日 21:00 查到最新且没有新消息，`last_message_date` 仍是 10 月 10 日，`synced_through` 会推进到 12 月 14 日 21:00。更早的缺口看 `missing`。当天再次更新会重读当天，`message_count_delta` 表示档案条数净变化。
+
+若客户端消息表持续为空，工具会记录 `last_checked_at`，保留已有记录和已核实的截止时间，本轮不再尝试。若只能确认最早可见日期之后的记录，首日原文会单独保存在 `earliest-unverified-日期.json`，可通过 `lookup` 的 `partial_files` 查找。详见[本地归档说明](.agents/skills/wecom-local-history/SKILL.md)。
